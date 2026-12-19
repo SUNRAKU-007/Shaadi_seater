@@ -1,4 +1,5 @@
 from collections import Counter
+import json
 from typing import Any
 
 from src.errors import AppError
@@ -39,6 +40,31 @@ def _validate_optimizer_output(
             message=f"Guest(s) both assigned and unseated: {sorted(overlap)[:5]}",
         )
 
+    covered = set(output.assignments.keys()) | unseated_set
+    missing = sorted(valid_guests - covered)
+    if missing:
+        raise AppError(
+            status_code=500,
+            code="INVALID_OPTIMIZER_OUTPUT",
+            message=f"Missing guest(s) in optimizer output: {missing[:5]}",
+        )
+    unknown = sorted(covered - valid_guests)
+    if unknown:
+        raise AppError(
+            status_code=500,
+            code="INVALID_OPTIMIZER_OUTPUT",
+            message=f"Unknown guest(s) in optimizer output: {unknown[:5]}",
+        )
+
+    try:
+        json.dumps(output.violations, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise AppError(
+            status_code=500,
+            code="INVALID_OPTIMIZER_OUTPUT",
+            message=f"Violations are not valid JSON: {exc}",
+        ) from exc
+
     table_counts: Counter[str] = Counter()
     for guest_id, table_id in output.assignments.items():
         if guest_id not in valid_guests:
@@ -72,10 +98,10 @@ def _format_short_error(exc: Exception) -> str:
 
 
 def handler(event: dict[str, Any], context: Any = None) -> dict[str, Any]:
-    event_id = event["event_id"]
     job_id = event["job_id"]
 
     job = jobs_repo.get_job_item(job_id)
+    event_id = job["event_id"]
     if job.get("status") == "SUCCEEDED":
         logger.info(
             "Optimizer job already succeeded; skipping",
@@ -88,6 +114,16 @@ def handler(event: dict[str, Any], context: Any = None) -> dict[str, Any]:
         }
 
     try:
+        if "event_id" in event and event["event_id"] is not None and event["event_id"] != event_id:
+            raise AppError(
+                status_code=500,
+                code="EVENT_MISMATCH",
+                message=(
+                    f"Event mismatch for job '{job_id}': "
+                    f"payload has '{event['event_id']}', job has '{event_id}'"
+                ),
+            )
+
         jobs_repo.mark_running(job_id)
 
         all_guests = guests_repo.list_guests(event_id)
@@ -142,7 +178,16 @@ def handler(event: dict[str, Any], context: Any = None) -> dict[str, Any]:
         arr_sk = committed.arrangement_sk if committed else None
         return {"status": "SUCCEEDED", "job_id": job_id, "arrangement_sk": arr_sk}
     except Exception as exc:
-        jobs_repo.mark_failed(job_id, _format_short_error(exc))
+        try:
+            jobs_repo.mark_failed(job_id, _format_short_error(exc))
+        except Exception as mark_exc:
+            logger.warning(
+                "Failed to mark optimizer job as FAILED",
+                extra={
+                    "job_id": job_id,
+                    "secondary_error_type": type(mark_exc).__name__,
+                },
+            )
         logger.warning(
             "Optimizer job failed",
             extra={

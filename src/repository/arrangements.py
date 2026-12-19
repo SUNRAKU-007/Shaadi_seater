@@ -258,7 +258,10 @@ def commit_result(
     try:
         ddb_client.transact_write_items(TransactItems=transact_items)
     except ClientError as exc:
-        if exc.response["Error"]["Code"] != "TransactionCanceledException":
+        err_code = exc.response["Error"]["Code"]
+        if err_code == "TransactionConflictException":
+            raise StaleBaselineError(event_id, base_version) from exc
+        if err_code != "TransactionCanceledException":
             raise
         reasons = exc.response.get("CancellationReasons") or []
         job_reason = reasons[2].get("Code") if len(reasons) >= 3 else None

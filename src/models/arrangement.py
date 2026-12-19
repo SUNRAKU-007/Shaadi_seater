@@ -1,6 +1,6 @@
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from src.models.conflict import ConflictResponse
 from src.models.guest import GuestResponse
@@ -27,7 +27,7 @@ class OptimizerOutput(BaseModel):
     assignments: dict[str, str]
     unseated: list[str]
     violations: list[dict[str, Any]]
-    score: float
+    score: float = Field(allow_inf_nan=False)
 
 
 class ArrangementResponse(BaseModel):

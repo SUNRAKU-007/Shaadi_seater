@@ -309,3 +309,26 @@ def test_get_job_validates_job_id_and_404(client, auth_headers):
     r_missing = client.get("/jobs/" + ("0" * 32), headers=auth_headers)
     assert r_missing.status_code == 404
     assert r_missing.json()["error"]["code"] == "JOB_NOT_FOUND"
+
+
+def test_commit_result_transaction_conflict_raises_stale_baseline(dynamodb_table):
+    event_id = "arr-conflict-ev"
+    job = jobs_repo.create_job(event_id, "full", "full", base_version=0, table=dynamodb_table)
+    out = OptimizerOutput(assignments={"g1": "t1"}, unseated=[], violations=[], score=0.9)
+
+    mock_client = MagicMock()
+    mock_client.transact_write_items.side_effect = ClientError(
+        {"Error": {"Code": "TransactionConflictException", "Message": "conflict"}},
+        "TransactWriteItems",
+    )
+
+    with pytest.raises(StaleBaselineError):
+        arrangements_repo.commit_result(
+            event_id=event_id,
+            job_id=job["job_id"],
+            base_version=0,
+            output=out,
+            mode="full",
+            table=dynamodb_table,
+            client=mock_client,
+        )
