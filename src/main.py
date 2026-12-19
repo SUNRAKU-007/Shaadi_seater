@@ -18,10 +18,11 @@ def create_app() -> FastAPI:
     )
     register_exception_handlers(app)
 
-    if settings.local_dev and settings.cors_allow_origin:
+    origins = [o.strip() for o in settings.cors_allow_origin.split(",") if o.strip()]
+    if settings.local_dev and origins:
         app.add_middleware(
             CORSMiddleware,
-            allow_origins=[settings.cors_allow_origin],
+            allow_origins=origins,
             allow_credentials=False,
             allow_methods=["*"],
             allow_headers=["content-type", "x-api-key"],
