@@ -12,7 +12,7 @@ import time
 
 import httpx
 
-EVENT_ID = "smoke1"
+EVENT_ID = os.environ.get("SMOKE_EVENT_ID") or f"smoke-{int(time.time())}"
 POLL_INTERVAL_SECONDS = 2
 POLL_TIMEOUT_SECONDS = 90
 
@@ -33,11 +33,12 @@ def _poll_job(client: httpx.Client, job_id: str, step_prefix: str) -> None:
     while True:
         resp = client.get(f"/jobs/{job_id}")
         _expect_status(resp, 200, f"{step_prefix} poll")
-        status = resp.json().get("status")
+        body = resp.json()
+        status = body.get("status")
         if status == "SUCCEEDED":
             return
         if status == "FAILED":
-            _fail(f"{step_prefix} job ended with status FAILED")
+            _fail(f"{step_prefix} job ended with status FAILED: {body.get('error')}")
         if time.monotonic() >= deadline:
             _fail(f"{step_prefix} job timed out after {POLL_TIMEOUT_SECONDS}s")
         time.sleep(POLL_INTERVAL_SECONDS)
@@ -56,12 +57,14 @@ def main() -> None:
     if not api_url or not api_key:
         _fail("API_URL and API_KEY environment variables must both be set.")
 
+    if not api_url.startswith("https://") and "localhost" not in api_url and "127.0.0.1" not in api_url:
+        _fail("API_URL must use https because the API key is sent as a header.")
     headers = {"X-API-Key": api_key}
 
     tables = [
-        {"table_id": "t_warm", "name": "Warm Table", "capacity": 4, "is_warm": True},
-        {"table_id": "t_draught", "name": "Door Table", "capacity": 4, "near_draught": True},
-        {"table_id": "t_wheel", "name": "Access Table", "capacity": 4, "wheelchair_slots": 1},
+        {"table_id": "t_warm", "name": "Warm Table", "capacity": 5, "is_warm": True},
+        {"table_id": "t_draught", "name": "Door Table", "capacity": 5, "near_draught": True},
+        {"table_id": "t_wheel", "name": "Access Table", "capacity": 5, "wheelchair_slots": 1},
     ]
 
     guests = [
