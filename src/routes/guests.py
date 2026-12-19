@@ -54,8 +54,10 @@ async def upload_guests_csv(
 ) -> CSVUploadResponse:
     validate_identifier(event_id, "event_id")
     raw_bytes = await file.read()
-    parsed, warnings = parse_and_validate_guests_csv(event_id, raw_bytes)
-    written = guests_repo.batch_upsert_guests(event_id, parsed)
+    parsed, warnings, present_columns = parse_and_validate_guests_csv(event_id, raw_bytes)
+    written = guests_repo.batch_upsert_guests(
+        event_id, parsed, present_columns=present_columns
+    )
     return CSVUploadResponse(
         uploaded_count=len(written),
         message=(

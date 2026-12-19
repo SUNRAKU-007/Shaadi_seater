@@ -4,6 +4,7 @@ from moto import mock_aws
 import pytest
 
 from src.main import create_app
+from src.repository.dynamodb import clear_dynamodb_caches
 
 TEST_TABLE_NAME = "SeatingTable"
 TEST_API_KEY = "test-secret-api-key"
@@ -25,6 +26,7 @@ def env(monkeypatch):
 
 @pytest.fixture
 def dynamodb_table(env):
+    clear_dynamodb_caches()
     with mock_aws():
         ddb = boto3.resource("dynamodb", region_name="ap-south-1")
         table = ddb.create_table(
@@ -41,6 +43,7 @@ def dynamodb_table(env):
         )
         table.wait_until_exists()
         yield table
+    clear_dynamodb_caches()
 
 
 @pytest.fixture

@@ -46,10 +46,10 @@ def _parse_bool(raw: str, field: str, row_num: int, errors: list[CSVRowError]) -
 def parse_and_validate_guests_csv(
     event_id: str,
     raw_bytes: bytes,
-) -> tuple[list[tuple[str, GuestCreate]], list[str]]:
+) -> tuple[list[tuple[str, GuestCreate]], list[str], set[str]]:
     """Parse and validate an entire CSV file before any DynamoDB writes.
 
-    Returns (list of (guest_id, GuestCreate), warnings).
+    Returns (list of (guest_id, GuestCreate), warnings, present_columns).
     Raises AppError(422) with row-level errors if anything is invalid.
     """
     if len(raw_bytes) > MAX_CSV_BYTES:
@@ -85,16 +85,34 @@ def parse_and_validate_guests_csv(
         )
 
     header_map: dict[str, str] = {}
+    seen_headers: set[str] = set()
+    duplicate_headers: list[str] = []
     warnings: list[str] = []
     for raw_header in reader.fieldnames:
         if raw_header is None:
             continue
         cleaned = raw_header.strip().lower()
+        if cleaned:
+            if cleaned in seen_headers:
+                if cleaned not in duplicate_headers:
+                    duplicate_headers.append(cleaned)
+            else:
+                seen_headers.add(cleaned)
         header_map[raw_header] = cleaned
         if cleaned and cleaned not in KNOWN_COLUMNS:
             warnings.append(f"Unknown column ignored: '{raw_header.strip()}'")
 
-    if "name" not in header_map.values():
+    if duplicate_headers:
+        raise AppError(
+            status_code=422,
+            code="CSV_DUPLICATE_COLUMN",
+            message=f"CSV contains duplicate column(s): {', '.join(duplicate_headers)}",
+            details={"duplicate_columns": duplicate_headers},
+        )
+
+    present_columns = seen_headers & KNOWN_COLUMNS
+
+    if "name" not in present_columns:
         raise AppError(
             status_code=422,
             code="CSV_MISSING_REQUIRED_COLUMN",
@@ -200,4 +218,4 @@ def parse_and_validate_guests_csv(
             details={"row_errors": [e.model_dump() for e in errors]},
         )
 
-    return parsed, warnings
+    return parsed, warnings, present_columns

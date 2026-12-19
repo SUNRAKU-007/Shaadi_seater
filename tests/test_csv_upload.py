@@ -114,3 +114,78 @@ def test_csv_upload_over_1mb_rejected(client, auth_headers):
     )
     assert resp.status_code == 422
     assert resp.json()["error"]["code"] == "CSV_TOO_LARGE"
+
+
+def test_csv_upsert_preserves_created_at_and_absent_columns(client, auth_headers):
+    event_id = "csv-merge-ev"
+    initial_csv = "name,household_id,needs_warm,rsvp_status\nVikram Singh,singh-1,yes,confirmed\n"
+    r1 = client.post(
+        f"/events/{event_id}/guests/upload",
+        files={"file": ("g1.csv", initial_csv.encode("utf-8"), "text/csv")},
+        headers=auth_headers,
+    )
+    assert r1.status_code == 200
+    g1 = r1.json()["guests"][0]
+    guest_id = g1["guest_id"]
+    original_created_at = g1["created_at"]
+
+    # PATCH rsvp_status -> declined
+    patched = client.patch(
+        f"/events/{event_id}/guests/{guest_id}",
+        json={"rsvp_status": "declined"},
+        headers=auth_headers,
+    )
+    assert patched.status_code == 200
+    assert patched.json()["rsvp_status"] == "declined"
+
+    # Re-upload CSV WITHOUT rsvp_status column (and with blank needs_warm -> False)
+    merge_csv = "name,household_id,needs_warm\nVikram Singh,singh-1,\n"
+    r2 = client.post(
+        f"/events/{event_id}/guests/upload",
+        files={"file": ("g2.csv", merge_csv.encode("utf-8"), "text/csv")},
+        headers=auth_headers,
+    )
+    assert r2.status_code == 200
+    after_merge = client.get(f"/events/{event_id}/guests/{guest_id}", headers=auth_headers).json()
+    assert after_merge["created_at"] == original_created_at
+    assert after_merge["rsvp_status"] == "declined"  # absent column preserved
+    assert after_merge["needs_warm"] is False  # blank boolean cell in present column -> False
+
+    # Re-upload CSV WITH rsvp_status column -> overwrites it
+    overwrite_csv = "name,household_id,rsvp_status\nVikram Singh,singh-1,confirmed\n"
+    r3 = client.post(
+        f"/events/{event_id}/guests/upload",
+        files={"file": ("g3.csv", overwrite_csv.encode("utf-8"), "text/csv")},
+        headers=auth_headers,
+    )
+    assert r3.status_code == 200
+    after_overwrite = client.get(f"/events/{event_id}/guests/{guest_id}", headers=auth_headers).json()
+    assert after_overwrite["created_at"] == original_created_at
+    assert after_overwrite["rsvp_status"] == "confirmed"
+
+
+def test_csv_duplicate_columns_return_422(client, auth_headers):
+    csv_text = "Name, household_id,  name \nAsha,h1,Other\n"
+    resp = client.post(
+        "/events/ev1/guests/upload",
+        files={"file": ("dupecols.csv", csv_text.encode("utf-8"), "text/csv")},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 422
+    err = resp.json()["error"]
+    assert err["code"] == "CSV_DUPLICATE_COLUMN"
+    assert "name" in err["details"]["duplicate_columns"]
+
+
+def test_csv_invalid_guest_id_returns_row_error(client, auth_headers):
+    csv_text = "guest_id,name\nbad#id,Asha\n"
+    resp = client.post(
+        "/events/ev1/guests/upload",
+        files={"file": ("badid.csv", csv_text.encode("utf-8"), "text/csv")},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 422
+    err = resp.json()["error"]
+    assert err["code"] == "CSV_VALIDATION_FAILED"
+    assert err["details"]["row_errors"][0]["row"] == 2
+    assert err["details"]["row_errors"][0]["field"] == "guest_id"

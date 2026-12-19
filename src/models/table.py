@@ -1,4 +1,6 @@
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from src.validators import ID_PATTERN
 
@@ -39,6 +41,17 @@ class TableUpdate(BaseModel):
     is_warm: bool | None = None
     wheelchair_slots: int | None = Field(default=None, ge=0, le=500)
     near_draught: bool | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_null_values(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            null_fields = [k for k, v in data.items() if v is None]
+            if null_fields:
+                raise ValueError(
+                    f"Null values are not allowed for field(s): {', '.join(null_fields)}"
+                )
+        return data
 
     @field_validator("name")
     @classmethod

@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from functools import lru_cache
 import time
 from typing import Any
 
@@ -18,12 +19,19 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+@lru_cache(maxsize=1)
 def get_dynamodb_resource():
     return boto3.resource("dynamodb")
 
 
+@lru_cache(maxsize=1)
 def get_dynamodb_client():
     return boto3.client("dynamodb")
+
+
+def clear_dynamodb_caches() -> None:
+    get_dynamodb_resource.cache_clear()
+    get_dynamodb_client.cache_clear()
 
 
 def get_table(table_name: str | None = None):

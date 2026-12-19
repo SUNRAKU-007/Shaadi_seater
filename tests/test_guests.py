@@ -150,3 +150,75 @@ def test_query_all_paginates_until_last_evaluated_key_exhausted():
     assert mock_table.query.call_count == 3
     assert mock_table.query.call_args_list[1].kwargs["ExclusiveStartKey"] == {"PK": "p", "SK": "s2"}
     assert mock_table.query.call_args_list[2].kwargs["ExclusiveStartKey"] == {"PK": "p", "SK": "s3"}
+
+
+def test_delete_guest_keeps_guest_if_conflict_batch_delete_fails(client, auth_headers, monkeypatch):
+    event_id = "retry-del-ev"
+    for gid, name in [("g1", "One"), ("g2", "Two")]:
+        assert client.post(
+            f"/events/{event_id}/guests",
+            json={"guest_id": gid, "name": name},
+            headers=auth_headers,
+        ).status_code == 201
+    assert client.post(
+        f"/events/{event_id}/conflicts",
+        json={"type": "keep_apart", "guest_a": "g1", "guest_b": "g2"},
+        headers=auth_headers,
+    ).status_code == 201
+
+    import src.repository.guests as guests_repo
+
+    original_batch_write = guests_repo.batch_write_items
+    monkeypatch.setattr(
+        guests_repo,
+        "batch_write_items",
+        MagicMock(side_effect=RuntimeError("simulated batch failure")),
+    )
+
+    from fastapi.testclient import TestClient
+    from src.main import create_app
+
+    no_raise_client = TestClient(create_app(), raise_server_exceptions=False)
+    failed = no_raise_client.delete(f"/events/{event_id}/guests/g1", headers=auth_headers)
+    assert failed.status_code == 500
+
+    # Guest g1 must still exist because conflict deletion failed first
+    assert client.get(f"/events/{event_id}/guests/g1", headers=auth_headers).status_code == 200
+    assert len(client.get(f"/events/{event_id}/conflicts", headers=auth_headers).json()["items"]) == 1
+
+    # Restore batch_write_items and retry DELETE -> succeeds and removes everything
+    monkeypatch.setattr(guests_repo, "batch_write_items", original_batch_write)
+    retried = client.delete(f"/events/{event_id}/guests/g1", headers=auth_headers)
+    assert retried.status_code == 204
+    assert client.get(f"/events/{event_id}/guests/g1", headers=auth_headers).status_code == 404
+    assert client.get(f"/events/{event_id}/conflicts", headers=auth_headers).json()["items"] == []
+
+
+def test_guest_update_rejects_extra_fields_nulls_and_blank_name(client, auth_headers):
+    event_id = "upd-val-ev"
+    assert client.post(
+        f"/events/{event_id}/guests",
+        json={"guest_id": "g1", "name": "Priya"},
+        headers=auth_headers,
+    ).status_code == 201
+
+    for bad_payload in [
+        {"guest_id": "x"},
+        {"PK": "EVENT#other"},
+        {"SK": "GUEST#other"},
+        {"event_id": "other"},
+        {"created_at": "2020-01-01T00:00:00+00:00"},
+        {"name": None},
+        {"name": "   "},
+        {"age_group": None},
+        {"rsvp_status": None},
+        {"needs_warm": None},
+        {"needs_wheelchair_space": None},
+        {"away_from_draught": None},
+    ]:
+        resp = client.patch(
+            f"/events/{event_id}/guests/g1",
+            json=bad_payload,
+            headers=auth_headers,
+        )
+        assert resp.status_code == 422, f"Expected 422 for payload {bad_payload}, got {resp.status_code}"

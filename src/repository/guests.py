@@ -141,21 +141,10 @@ def update_guest(event_id: str, guest_id: str, payload: GuestUpdate, table=None)
 
 def delete_guest(event_id: str, guest_id: str, table=None, client=None) -> None:
     tbl = table or get_table()
-    try:
-        tbl.delete_item(
-            Key={"PK": _pk(event_id), "SK": _sk(guest_id)},
-            ConditionExpression="attribute_exists(PK)",
-        )
-    except ClientError as exc:
-        if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
-            raise AppError(
-                status_code=404,
-                code="GUEST_NOT_FOUND",
-                message=f"Guest '{guest_id}' not found in event '{event_id}'",
-            ) from exc
-        raise
+    # (a) Confirm guest exists (raises 404 if missing)
+    get_guest(event_id, guest_id, table=tbl)
 
-    # Cascade delete all conflicts referencing this guest
+    # (b) Query and batch-delete all conflicts referencing this guest first
     conflicts = query_all(
         tbl,
         KeyConditionExpression=Key("PK").eq(_pk(event_id)) & Key("SK").begins_with("CONFLICT#"),
@@ -168,15 +157,67 @@ def delete_guest(event_id: str, guest_id: str, table=None, client=None) -> None:
     if delete_keys:
         batch_write_items(delete_keys=delete_keys, table_name=tbl.name, client=client)
 
+    # (c) Delete the guest item; if already gone concurrently, treat as success
+    try:
+        tbl.delete_item(
+            Key={"PK": _pk(event_id), "SK": _sk(guest_id)},
+            ConditionExpression="attribute_exists(PK)",
+        )
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            return
+        raise
+
+
+_MERGEABLE_FIELDS = (
+    "name",
+    "household_id",
+    "needs_warm",
+    "needs_wheelchair_space",
+    "away_from_draught",
+    "age_group",
+    "rsvp_status",
+)
+
 
 def batch_upsert_guests(
     event_id: str,
     guests: list[tuple[str, GuestCreate]],
+    present_columns: set[str] | None = None,
     table_name: str | None = None,
+    table=None,
     client=None,
 ) -> list[GuestResponse]:
+    if not guests:
+        return []
+
+    tbl = table or get_table(table_name)
+    existing_items = query_all(
+        tbl,
+        KeyConditionExpression=Key("PK").eq(_pk(event_id)) & Key("SK").begins_with("GUEST#"),
+    )
+    existing_by_id: dict[str, dict[str, Any]] = {
+        item["guest_id"]: item for item in existing_items
+    }
+
     now = utc_now_iso()
-    items = [_build_item(event_id, payload, guest_id, now) for guest_id, payload in guests]
-    if items:
-        batch_write_items(put_items=items, table_name=table_name, client=client)
+    columns_to_update = (
+        set(present_columns) if present_columns is not None else set(_MERGEABLE_FIELDS)
+    )
+    items: list[dict[str, Any]] = []
+    for guest_id, payload in guests:
+        existing = existing_by_id.get(guest_id)
+        if existing is None:
+            items.append(_build_item(event_id, payload, guest_id, now))
+            continue
+
+        merged = dict(existing)
+        merged["updated_at"] = now
+        payload_data = payload.model_dump()
+        for field in _MERGEABLE_FIELDS:
+            if field in columns_to_update:
+                merged[field] = payload_data[field]
+        items.append(merged)
+
+    batch_write_items(put_items=items, table_name=tbl.name, client=client)
     return [_to_response(item) for item in items]

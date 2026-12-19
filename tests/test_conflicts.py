@@ -57,3 +57,20 @@ def test_conflict_same_guest_rejected(client, auth_headers):
         headers=auth_headers,
     )
     assert r.status_code == 422
+
+
+def test_conflict_routes_reject_invalid_identifiers(client, auth_headers):
+    assert client.get("/events/bad%23ev/conflicts", headers=auth_headers).status_code == 422
+    assert client.delete("/events/bad%23ev/conflicts/g1/g2", headers=auth_headers).status_code == 422
+    assert client.delete("/events/ev1/conflicts/bad%23a/g2", headers=auth_headers).status_code == 422
+    assert client.delete("/events/ev1/conflicts/g1/bad%23b", headers=auth_headers).status_code == 422
+    assert client.post(
+        "/events/ev1/conflicts",
+        json={"type": "keep_apart", "guest_a": "bad#a", "guest_b": "g2"},
+        headers=auth_headers,
+    ).status_code == 422
+    assert client.post(
+        "/events/ev1/conflicts",
+        json={"type": "keep_apart", "guest_a": "g1", "guest_b": "bad#b"},
+        headers=auth_headers,
+    ).status_code == 422

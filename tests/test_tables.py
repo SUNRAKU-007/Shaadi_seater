@@ -73,3 +73,29 @@ def test_table_id_with_hash_rejected(client, auth_headers):
         headers=auth_headers,
     )
     assert resp.status_code == 422
+
+
+def test_table_update_rejects_extra_fields_nulls_and_blank_name(client, auth_headers):
+    event_id = "tbl-val-ev"
+    assert client.post(
+        f"/events/{event_id}/tables",
+        json={"table_id": "t1", "name": "Main", "capacity": 8},
+        headers=auth_headers,
+    ).status_code == 201
+
+    for bad_payload in [
+        {"table_id": "t2"},
+        {"PK": "EVENT#other"},
+        {"name": None},
+        {"name": "   "},
+        {"capacity": None},
+        {"is_warm": None},
+        {"wheelchair_slots": None},
+        {"near_draught": None},
+    ]:
+        resp = client.patch(
+            f"/events/{event_id}/tables/t1",
+            json=bad_payload,
+            headers=auth_headers,
+        )
+        assert resp.status_code == 422, f"Expected 422 for payload {bad_payload}, got {resp.status_code}"
