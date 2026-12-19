@@ -11,8 +11,8 @@ TEST_API_KEY = "test-secret-api-key"
 TEST_ORIGIN = "http://localhost:3000"
 
 
-@pytest.fixture
-def env(monkeypatch):
+@pytest.fixture(autouse=True)
+def env(monkeypatch, tmp_path):
     monkeypatch.setenv("TABLE_NAME", TEST_TABLE_NAME)
     monkeypatch.setenv("API_KEY", TEST_API_KEY)
     monkeypatch.setenv("CORS_ALLOW_ORIGIN", TEST_ORIGIN)
@@ -22,6 +22,10 @@ def env(monkeypatch):
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
     monkeypatch.setenv("AWS_SECURITY_TOKEN", "testing")
     monkeypatch.setenv("AWS_SESSION_TOKEN", "testing")
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "nonexistent_credentials"))
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "nonexistent_config"))
 
 
 @pytest.fixture

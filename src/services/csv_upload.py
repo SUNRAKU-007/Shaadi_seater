@@ -134,6 +134,19 @@ def parse_and_validate_guests_csv(
     seen_ids: dict[str, int] = {}
 
     for row_num, raw_row in enumerate(rows, start=2):  # header is row 1
+        if None in raw_row:
+            errors.append(
+                CSVRowError(
+                    row=row_num,
+                    field="row",
+                    message=(
+                        "Row has more cells than the header. "
+                        "A value containing a comma must be wrapped in double quotes."
+                    ),
+                )
+            )
+            continue
+
         row = {
             header_map[k]: (v if v is not None else "")
             for k, v in raw_row.items()

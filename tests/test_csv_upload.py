@@ -1,5 +1,7 @@
 from unittest.mock import MagicMock
 
+import boto3
+
 from src.repository.dynamodb import batch_write_items
 
 
@@ -189,3 +191,39 @@ def test_csv_invalid_guest_id_returns_row_error(client, auth_headers):
     assert err["code"] == "CSV_VALIDATION_FAILED"
     assert err["details"]["row_errors"][0]["row"] == 2
     assert err["details"]["row_errors"][0]["field"] == "guest_id"
+
+
+def test_csv_unquoted_comma_rejected_and_quoted_comma_accepted(client, auth_headers):
+    event_id = "csv-comma-bad"
+    bad_csv = "name,household_id\nValid Guest,h1\nSingh, Raj,singh-1\n"
+    r_bad = client.post(
+        f"/events/{event_id}/guests/upload",
+        files={"file": ("bad_comma.csv", bad_csv.encode("utf-8"), "text/csv")},
+        headers=auth_headers,
+    )
+    assert r_bad.status_code == 422
+    err = r_bad.json()["error"]
+    assert err["code"] == "CSV_VALIDATION_FAILED"
+    row_errors = err["details"]["row_errors"]
+    assert len(row_errors) == 1
+    assert row_errors[0]["row"] == 3
+    assert row_errors[0]["field"] == "row"
+    assert "double quotes" in row_errors[0]["message"]
+    assert client.get(f"/events/{event_id}/guests", headers=auth_headers).json()["items"] == []
+
+    event_ok = "csv-comma-ok"
+    ok_csv = 'name,household_id\n"Singh, Raj",singh-1\n'
+    r_ok = client.post(
+        f"/events/{event_ok}/guests/upload",
+        files={"file": ("ok_comma.csv", ok_csv.encode("utf-8"), "text/csv")},
+        headers=auth_headers,
+    )
+    assert r_ok.status_code == 200
+    guests = client.get(f"/events/{event_ok}/guests", headers=auth_headers).json()["items"]
+    assert len(guests) == 1
+    assert guests[0]["name"] == "Singh, Raj"
+    assert guests[0]["household_id"] == "singh-1"
+
+
+def test_boto3_uses_fake_testing_credentials():
+    assert boto3.Session().get_credentials().access_key == "testing"
