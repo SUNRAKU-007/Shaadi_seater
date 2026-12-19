@@ -20,6 +20,10 @@ RESOURCE_ROUTES = [
     ("GET", "/events/ev1/conflicts"),
     ("POST", "/events/ev1/conflicts"),
     ("DELETE", "/events/ev1/conflicts/g1/g2"),
+    ("GET", "/events/ev1/arrangement"),
+    ("GET", "/events/ev1/arrangements"),
+    ("POST", "/events/ev1/optimize"),
+    ("GET", "/jobs/" + ("0" * 32)),
 ]
 
 

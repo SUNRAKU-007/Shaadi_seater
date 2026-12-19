@@ -4,7 +4,7 @@ from mangum import Mangum
 
 from src.config import get_settings
 from src.errors import register_exception_handlers
-from src.routes import conflicts, guests, tables
+from src.routes import arrangements, conflicts, guests, jobs, tables
 
 
 def create_app() -> FastAPI:
@@ -34,6 +34,8 @@ def create_app() -> FastAPI:
     app.include_router(guests.router)
     app.include_router(tables.router)
     app.include_router(conflicts.router)
+    app.include_router(arrangements.router)
+    app.include_router(jobs.router)
     return app
 
 

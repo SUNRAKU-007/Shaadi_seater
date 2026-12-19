@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from decimal import Decimal
 from functools import lru_cache
 import time
 from typing import Any
@@ -19,6 +20,32 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def to_ddb(obj: Any) -> Any:
+    """Recursively convert Python floats to Decimal(str(x)) for DynamoDB."""
+    if isinstance(obj, float):
+        return Decimal(str(obj))
+    if isinstance(obj, dict):
+        return {k: to_ddb(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [to_ddb(v) for v in obj]
+    if isinstance(obj, tuple):
+        return [to_ddb(v) for v in obj]
+    return obj
+
+
+def from_ddb(obj: Any) -> Any:
+    """Recursively convert DynamoDB Decimals back to int or float."""
+    if isinstance(obj, Decimal):
+        if obj % 1 == 0:
+            return int(obj)
+        return float(obj)
+    if isinstance(obj, dict):
+        return {k: from_ddb(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [from_ddb(v) for v in obj]
+    return obj
+
+
 @lru_cache(maxsize=1)
 def get_dynamodb_resource():
     return boto3.resource("dynamodb")
@@ -29,9 +56,15 @@ def get_dynamodb_client():
     return boto3.client("dynamodb")
 
 
+@lru_cache(maxsize=1)
+def get_stepfunctions_client():
+    return boto3.client("stepfunctions")
+
+
 def clear_dynamodb_caches() -> None:
     get_dynamodb_resource.cache_clear()
     get_dynamodb_client.cache_clear()
+    get_stepfunctions_client.cache_clear()
 
 
 def get_table(table_name: str | None = None):
@@ -54,7 +87,8 @@ def query_all(table, **kwargs: Any) -> list[dict[str, Any]]:
 
 
 def _serialize_item(item: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    return {k: _serializer.serialize(v) for k, v in item.items()}
+    converted = to_ddb(item)
+    return {k: _serializer.serialize(v) for k, v in converted.items()}
 
 
 def batch_write_items(
