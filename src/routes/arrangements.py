@@ -85,10 +85,11 @@ def start_optimize(
             input=json.dumps({"event_id": event_id, "job_id": job_id}),
         )
     except Exception as exc:
-        short_msg = f"OPTIMIZER_START_FAILED: {type(exc).__name__}: {exc}"[:500]
+        short_msg = f"OPTIMIZER_START_FAILED: {type(exc).__name__}"
         jobs_repo.mark_failed(job_id, short_msg)
         logger.error(
-            "Failed to start optimizer state machine",
+            "Failed to start optimizer state machine: %s",
+            exc,
             extra={"event_id": event_id, "job_id": job_id, "error_type": type(exc).__name__},
         )
         raise AppError(

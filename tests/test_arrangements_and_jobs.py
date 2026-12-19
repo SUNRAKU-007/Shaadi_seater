@@ -278,22 +278,25 @@ def test_optimize_start_execution_failure_returns_502_and_marks_job_failed(
     _seed_event(client, auth_headers, event_id)
     monkeypatch.setenv("STATE_MACHINE_ARN", FAKE_SM_ARN)
 
+    secret_arn = "arn:aws:states:ap-south-1:123456789012:stateMachine:X"
     mock_sfn = MagicMock()
-    mock_sfn.start_execution.side_effect = RuntimeError("SFN unavailable")
+    mock_sfn.start_execution.side_effect = RuntimeError(f"SFN unavailable for {secret_arn}")
     import src.routes.arrangements as arr_routes
 
     monkeypatch.setattr(arr_routes, "get_stepfunctions_client", lambda: mock_sfn)
 
     resp = client.post(f"/events/{event_id}/optimize", headers=auth_headers)
     assert resp.status_code == 502
+    assert secret_arn not in resp.text
     err = resp.json()["error"]
     assert err["code"] == "OPTIMIZER_START_FAILED"
     job_id = err["details"]["job_id"]
 
     job_resp = client.get(f"/jobs/{job_id}", headers=auth_headers)
     assert job_resp.status_code == 200
+    assert secret_arn not in job_resp.text
     assert job_resp.json()["status"] == "FAILED"
-    assert "SFN unavailable" in job_resp.json()["error"]
+    assert job_resp.json()["error"] == "OPTIMIZER_START_FAILED: RuntimeError"
 
 
 def test_get_job_validates_job_id_and_404(client, auth_headers):
