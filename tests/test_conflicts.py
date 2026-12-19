@@ -74,3 +74,12 @@ def test_conflict_routes_reject_invalid_identifiers(client, auth_headers):
         json={"type": "keep_apart", "guest_a": "g1", "guest_b": "bad#b"},
         headers=auth_headers,
     ).status_code == 422
+
+
+def test_conflict_guest_a_trailing_newline_rejected(client, auth_headers):
+    resp = client.post(
+        "/events/ev1/conflicts",
+        json={"type": "keep_apart", "guest_a": "x\n", "guest_b": "g2"},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 422

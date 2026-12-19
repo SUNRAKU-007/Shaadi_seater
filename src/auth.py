@@ -16,7 +16,9 @@ def require_api_key(
             code="AUTH_MISCONFIGURED",
             message="Server API key is not configured",
         )
-    if not x_api_key or not hmac.compare_digest(x_api_key, expected):
+    if not x_api_key or not hmac.compare_digest(
+        x_api_key.encode("utf-8"), expected.encode("utf-8")
+    ):
         raise AppError(
             status_code=401,
             code="UNAUTHORIZED",

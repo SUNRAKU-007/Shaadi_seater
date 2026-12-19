@@ -1,5 +1,7 @@
 import hashlib
+import json
 from typing import Any
+import unicodedata
 
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
@@ -9,8 +11,15 @@ from src.models.guest import GuestCreate, GuestResponse, GuestUpdate
 from src.repository.dynamodb import batch_write_items, get_table, query_all, utc_now_iso
 
 
+def _norm(value: str) -> str:
+    return " ".join(unicodedata.normalize("NFKC", value).split()).casefold()
+
+
 def derive_guest_id(event_id: str, name: str, household_id: str) -> str:
-    raw = f"{event_id}:{name.strip().lower()}:{household_id.strip().lower()}"
+    raw = json.dumps(
+        [event_id, _norm(name), _norm(household_id)],
+        separators=(",", ":"),
+    )
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 

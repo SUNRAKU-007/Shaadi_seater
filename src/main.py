@@ -8,10 +8,16 @@ from src.routes import conflicts, guests, tables
 
 
 def create_app() -> FastAPI:
-    app = FastAPI(title="Shaadi Seating Solver API", version="0.1.0")
+    settings = get_settings()
+    app = FastAPI(
+        title="Shaadi Seating Solver API",
+        version="0.1.0",
+        docs_url="/docs" if settings.local_dev else None,
+        redoc_url="/redoc" if settings.local_dev else None,
+        openapi_url="/openapi.json" if settings.local_dev else None,
+    )
     register_exception_handlers(app)
 
-    settings = get_settings()
     if settings.local_dev and settings.cors_allow_origin:
         app.add_middleware(
             CORSMiddleware,
@@ -32,4 +38,4 @@ def create_app() -> FastAPI:
 
 
 app = create_app()
-handler = Mangum(app)
+handler = Mangum(app, lifespan="off")

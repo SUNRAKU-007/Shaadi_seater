@@ -1,6 +1,7 @@
 from unittest.mock import MagicMock
 
 from src.repository.dynamodb import query_all
+from src.repository.guests import derive_guest_id
 
 
 def test_guest_crud_lifecycle(client, auth_headers):
@@ -222,3 +223,26 @@ def test_guest_update_rejects_extra_fields_nulls_and_blank_name(client, auth_hea
             headers=auth_headers,
         )
         assert resp.status_code == 422, f"Expected 422 for payload {bad_payload}, got {resp.status_code}"
+
+
+def test_trailing_newline_ids_rejected(client, auth_headers):
+    r_body = client.post(
+        "/events/ev1/guests",
+        json={"guest_id": "abc\n", "name": "Test Guest"},
+        headers=auth_headers,
+    )
+    assert r_body.status_code == 422
+
+    r_path = client.get("/events/ev1%0A/guests", headers=auth_headers)
+    assert r_path.status_code == 422
+
+
+def test_derive_guest_id_collision_safe_and_normalized():
+    assert derive_guest_id("ev1", "a:b", "c") != derive_guest_id("ev1", "a", "b:c")
+    assert derive_guest_id("ev1", "John  Smith", "hh1") == derive_guest_id(
+        "ev1", "john smith", "hh1"
+    )
+    first = derive_guest_id("ev1", "Aarav Sharma", "sharma-1")
+    second = derive_guest_id("ev1", "Aarav Sharma", "sharma-1")
+    assert first == second
+    assert len(first) == 16

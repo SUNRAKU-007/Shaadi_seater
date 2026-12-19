@@ -20,7 +20,7 @@ class TableCreate(BaseModel):
     def check_table_id(cls, v: str | None) -> str | None:
         if v is None:
             return None
-        if not ID_PATTERN.match(v):
+        if not ID_PATTERN.fullmatch(v):
             raise ValueError("table_id must match ^[A-Za-z0-9_-]{1,64}$")
         return v
 

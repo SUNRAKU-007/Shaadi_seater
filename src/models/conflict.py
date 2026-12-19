@@ -17,7 +17,7 @@ class ConflictCreate(BaseModel):
     @field_validator("guest_a", "guest_b")
     @classmethod
     def check_guest_id(cls, v: str) -> str:
-        if not ID_PATTERN.match(v):
+        if not ID_PATTERN.fullmatch(v):
             raise ValueError("guest ID must match ^[A-Za-z0-9_-]{1,64}$")
         return v
 
