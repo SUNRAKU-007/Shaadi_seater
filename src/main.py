@@ -1,0 +1,35 @@
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from mangum import Mangum
+
+from src.config import get_settings
+from src.errors import register_exception_handlers
+from src.routes import conflicts, guests, tables
+
+
+def create_app() -> FastAPI:
+    app = FastAPI(title="Shaadi Seating Solver API", version="0.1.0")
+    register_exception_handlers(app)
+
+    settings = get_settings()
+    if settings.local_dev and settings.cors_allow_origin:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=[settings.cors_allow_origin],
+            allow_credentials=False,
+            allow_methods=["*"],
+            allow_headers=["content-type", "x-api-key"],
+        )
+
+    @app.get("/health", tags=["health"])
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    app.include_router(guests.router)
+    app.include_router(tables.router)
+    app.include_router(conflicts.router)
+    return app
+
+
+app = create_app()
+handler = Mangum(app)
