@@ -7,22 +7,28 @@ Parameters:
     Type: String
     NoEcho: true
     Description: Shared API key required in the X-API-Key header
-  AllowedOrigin:
-    Type: String
-    Default: https://example.com
-    Description: Allowed CORS origin for the HTTP API
+  AllowedOrigins:
+    Type: CommaDelimitedList
+    Default: http://localhost:3000
+    Description: Comma-separated list of allowed CORS origins
   ApiMemory:
     Type: Number
     Default: 512
   ApiTimeout:
     Type: Number
-    Default: 30
+    Default: 25
+    MaxValue: 29
+    Description: Must stay under the API Gateway HTTP API limit of 30 seconds
   OptimizerMemory:
     Type: Number
     Default: 1024
   OptimizerTimeout:
     Type: Number
     Default: 120
+  StateTaskTimeout:
+    Type: Number
+    Default: 150
+    Description: Must be larger than OptimizerTimeout
 
 Globals:
   Function:
@@ -38,6 +44,8 @@ Globals:
 Resources:
   SeatingTable:
     Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       BillingMode: PAY_PER_REQUEST
       AttributeDefinitions:
@@ -60,8 +68,7 @@ Resources:
     Type: AWS::Serverless::HttpApi
     Properties:
       CorsConfiguration:
-        AllowOrigins:
-          - !Ref AllowedOrigin
+        AllowOrigins: !Ref AllowedOrigins
         AllowHeaders:
           - content-type
           - x-api-key
@@ -91,7 +98,6 @@ Resources:
                 - dynamodb:PutItem
                 - dynamodb:UpdateItem
                 - dynamodb:Query
-                - dynamodb:TransactWriteItems
               Resource: !GetAtt SeatingTable.Arn
 
   OptimizerLogGroup:
@@ -134,67 +140,84 @@ Resources:
       DefinitionSubstitutions:
         OptimizerFunctionArn: !GetAtt OptimizerFunction.Arn
         TableName: !Ref SeatingTable
-        TaskTimeoutSeconds: !Ref OptimizerTimeout
-      Definition:
-        Comment: Async seating optimizer workflow
-        StartAt: RunOptimizer
-        States:
-          RunOptimizer:
-            Type: Task
-            Resource: arn:aws:states:::lambda:invoke
-            Parameters:
-              FunctionName: ${OptimizerFunctionArn}
-              Payload.$: $
-            OutputPath: $.Payload
-            TimeoutSeconds: !Ref OptimizerTimeout
-            Retry:
-              - ErrorEquals:
-                  - Lambda.ServiceException
-                  - Lambda.AWSLambdaException
-                  - Lambda.SdkClientException
-                  - Lambda.TooManyRequestsException
-                IntervalSeconds: 2
-                MaxAttempts: 2
-                BackoffRate: 2.0
-            Catch:
-              - ErrorEquals:
-                  - States.ALL
-                ResultPath: $.errorInfo
-                Next: MarkJobFailed
-            End: true
-          MarkJobFailed:
-            Type: Task
-            Resource: arn:aws:states:::dynamodb:updateItem
-            Parameters:
-              TableName: ${TableName}
-              Key:
-                PK:
-                  S.$: States.Format('JOB#{}', $.job_id)
-                SK:
-                  S: META
-              UpdateExpression: 'SET #s = :failed, #e = :err'
-              ConditionExpression: '#s <> :succeeded'
-              ExpressionAttributeNames:
-                '#s': status
-                '#e': error
-              ExpressionAttributeValues:
-                ':failed':
-                  S: FAILED
-                ':succeeded':
-                  S: SUCCEEDED
-                ':err':
-                  S.$: States.Format('{}: {}', $.errorInfo.Error, $.errorInfo.Cause)
-            ResultPath: $.ddbResult
-            Catch:
-              - ErrorEquals:
-                  - States.ALL
-                ResultPath: $.markFailedError
-                Next: OptimizerFailed
-            Next: OptimizerFailed
-          OptimizerFailed:
-            Type: Fail
-            Error: OptimizerExecutionFailed
-            Cause: The seating optimizer task failed.
+        TaskTimeoutSeconds: !Ref StateTaskTimeout
+      DefinitionString: |
+        {
+          "Comment": "Async seating optimizer workflow",
+          "StartAt": "RunOptimizer",
+          "States": {
+            "RunOptimizer": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Parameters": {
+                "FunctionName": "${OptimizerFunctionArn}",
+                "Payload.$": "$"
+              },
+              "OutputPath": "$.Payload",
+              "TimeoutSeconds": ${TaskTimeoutSeconds},
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "Lambda.ServiceException",
+                    "Lambda.AWSLambdaException",
+                    "Lambda.SdkClientException",
+                    "Lambda.TooManyRequestsException"
+                  ],
+                  "IntervalSeconds": 2,
+                  "MaxAttempts": 2,
+                  "BackoffRate": 2.0
+                }
+              ],
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "ResultPath": "$.errorInfo",
+                  "Next": "MarkJobFailed"
+                }
+              ],
+              "End": true
+            },
+            "MarkJobFailed": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::dynamodb:updateItem",
+              "Parameters": {
+                "TableName": "${TableName}",
+                "Key": {
+                  "PK": {"S.$": "States.Format('JOB#{}', $.job_id)"},
+                  "SK": {"S": "META"}
+                },
+                "UpdateExpression": "SET #s = :failed, #e = :err, #u = :now",
+                "ConditionExpression": "#s IN (:queued, :running)",
+                "ExpressionAttributeNames": {
+                  "#s": "status",
+                  "#e": "error",
+                  "#u": "updated_at"
+                },
+                "ExpressionAttributeValues": {
+                  ":failed": {"S": "FAILED"},
+                  ":queued": {"S": "QUEUED"},
+                  ":running": {"S": "RUNNING"},
+                  ":err": {"S.$": "States.Format('STATE_MACHINE_FAILURE: {}', $.errorInfo.Error)"},
+                  ":now": {"S.$": "$$.State.EnteredTime"}
+                }
+              },
+              "ResultPath": "$.ddbResult",
+              "Catch": [
+                {
+                  "ErrorEquals": ["States.ALL"],
+                  "ResultPath": "$.markFailedError",
+                  "Next": "OptimizerFailed"
+                }
+              ],
+              "Next": "OptimizerFailed"
+            },
+            "OptimizerFailed": {
+              "Type": "Fail",
+              "Error": "OptimizerExecutionFailed",
+              "Cause": "The seating optimizer task failed."
+            }
+          }
+        }
 
   ApiFunction:
     Type: AWS::Serverless::Function
@@ -206,7 +229,7 @@ Resources:
       Environment:
         Variables:
           API_KEY: !Ref ApiKey
-          CORS_ALLOW_ORIGIN: !Ref AllowedOrigin
+          CORS_ALLOW_ORIGIN: !Join [",", !Ref AllowedOrigins]
           STATE_MACHINE_ARN: !Ref OptimizerStateMachine
       Policies:
         - Statement:
@@ -219,7 +242,6 @@ Resources:
                 - dynamodb:DeleteItem
                 - dynamodb:Query
                 - dynamodb:BatchWriteItem
-                - dynamodb:TransactWriteItems
               Resource: !GetAtt SeatingTable.Arn
             - Sid: StartOptimizerStateMachineOnly
               Effect: Allow
