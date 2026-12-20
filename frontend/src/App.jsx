@@ -339,9 +339,29 @@ export default function App() {
     if (mode === 'api') {
       const res = await uploadGuestsCsv(session.eventId, file);
       await loadLiveEvent(session.eventId);
-      return res?.uploaded_count ?? 0;
+      return {
+        uploaded_count: res?.uploaded_count ?? 0,
+        warnings: Array.isArray(res?.warnings) ? res.warnings : [],
+      };
     }
     const text = await file.text();
+    const lines = text.split(/\r?\n/).filter((l) => l.trim());
+    const headers = lines[0]
+      ? lines[0].replace(/^\uFEFF/, '').split(',').map((h) => h.trim().toLowerCase())
+      : [];
+    const known = new Set([
+      'guest_id',
+      'name',
+      'household_id',
+      'needs_warm',
+      'needs_wheelchair_space',
+      'away_from_draught',
+      'age_group',
+      'rsvp_status',
+    ]);
+    const warnings = headers
+      .filter((h) => h && !known.has(h))
+      .map((h) => `Unknown column ignored: '${h}'`);
     const parsed = parseSimpleCsv(text);
     const created = parsed.map((row, idx) => {
       const gid = `g-csv-${Date.now()}-${idx}`;
@@ -353,7 +373,7 @@ export default function App() {
         ? { ...prev, unseated: [...(prev.unseated || []), ...created.map((g) => g.guest_id)] }
         : prev
     );
-    return created.length;
+    return { uploaded_count: created.length, warnings };
   }
 
   async function handleAddConflict(payload) {
@@ -727,7 +747,9 @@ export default function App() {
               <GuestsWorkspace
                 mode={mode}
                 guests={guests}
+                tables={tables}
                 conflicts={conflicts}
+                arrangement={arrangement}
                 onAddGuest={handleAddGuest}
                 onUpdateGuest={handleUpdateGuest}
                 onDeleteGuest={handleDeleteGuest}
