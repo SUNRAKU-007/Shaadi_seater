@@ -143,11 +143,26 @@ def _assert_valid(inp: OptimizerInput, out) -> None:
     assert assigned | set(out.unseated) == guest_ids
     assert not assigned & set(out.unseated)
     assert len(out.unseated) == len(set(out.unseated))
-    caps = {t.table_id: t.capacity for t in inp.tables}
-    for tid in out.assignments.values():
-        assert tid in caps
-    for tid, cap in caps.items():
-        assert sum(1 for v in out.assignments.values() if v == tid) <= cap
+    tables_by_id = {t.table_id: t for t in inp.tables}
+    guests_by_id = {g.guest_id: g for g in inp.guests}
+    seat_counts = {tid: 0 for tid in tables_by_id}
+    wc_counts = {tid: 0 for tid in tables_by_id}
+    for gid, tid in out.assignments.items():
+        assert tid in tables_by_id
+        seat_counts[tid] += 1
+        if guests_by_id[gid].needs_wheelchair_space:
+            wc_counts[tid] += 1
+    for tid, table in tables_by_id.items():
+        assert seat_counts[tid] <= table.capacity, f"{tid}: {seat_counts[tid]} > {table.capacity}"
+        assert (
+            wc_counts[tid] <= table.wheelchair_slots
+        ), f"{tid}: wc {wc_counts[tid]} > {table.wheelchair_slots}"
+    for c in inp.conflicts:
+        if c.type == "keep_apart":
+            ta = out.assignments.get(c.guest_a)
+            tb = out.assignments.get(c.guest_b)
+            if ta is not None and tb is not None:
+                assert ta != tb, f"keep_apart violated for ({c.guest_a}, {c.guest_b}) at {ta}"
 
 
 @pytest.fixture(scope="module")
@@ -208,16 +223,24 @@ def test_minimal_change_keeps_previous_seats_stable(large_run):
     assert out2.unseated[0].startswith("new")
 
 
-def test_original_spec_wheelchair_shortage_minimizes_wheelchair_violations():
-    # As literally specified: only 4 tables x 2 slots = 8 slots for 30 wheelchair guests.
-    # Zero wheelchair violations is impossible; the minimum is 30 - 8 = 22.
+def test_original_spec_wheelchair_shortage_enforces_hard_slot_limits():
+    # Only 4 tables x 2 slots = 8 wheelchair slots for 30 wheelchair guests.
+    # Under hard-constraint policy, at most 8 wheelchair guests can be seated;
+    # the remaining 22 must be explicitly unseated with zero invalid table assignments.
     inp = _build_input(wc_tables=4)
     out = optimize(inp)
     _assert_valid(inp, out)
-    assert out.unseated == []
-    types = [v["type"] for v in out.violations]
-    assert types.count("wheelchair") == 22
-    assert "keep_apart" not in types
+    wc_guests = {g.guest_id for g in inp.guests if g.needs_wheelchair_space}
+    wc_seated = wc_guests & set(out.assignments)
+    wc_unseated = wc_guests & set(out.unseated)
+    assert len(wc_seated) == 8
+    assert len(wc_unseated) == 22
+    assert len(out.unseated) == 22
+    wc_viols = [v for v in out.violations if v["type"] == "wheelchair"]
+    assert len(wc_viols) == 22
+    assert all(v["table_id"] is None for v in wc_viols)
+    assert all(v.get("reason") == "insufficient_wheelchair_slots" for v in wc_viols)
+    assert not any(v["type"] == "keep_apart" for v in out.violations)
 
 
 def test_deterministic_output():
@@ -436,3 +459,198 @@ def test_greedy_hostile_instance():
         f"final_cost={final_cost} needs_warm_violations={warm_violations}"
     )
     assert final_cost <= 330
+
+
+def test_400_guests_variable_table_capacities_benchmark():
+    # Variable capacities summing to 400 seats (mix of 4, 6, 8, 10, 12, 16)
+    caps = [4, 6, 8, 10, 12, 16, 8, 10, 6, 10, 12, 8, 10, 6, 12, 10, 8, 6, 12, 10]
+    # 184 * 2 = 368; add 4 tables of 8 => 400 seats across 44 tables
+    caps = caps * 2 + [8, 8, 8, 8]
+    assert sum(caps) == 400
+
+    base_inp = _build_input(
+        n_guests=400,
+        n_tables=len(caps),
+        capacity=10,
+        warm_tables=9,
+        draught_tables=6,
+        wc_tables=16,
+        wc_slots=2,
+        wc_guests=28,
+        warm_guests=55,
+        away_guests=20,
+        senior_guests=20,
+        apart_pairs=20,
+        together_pairs=25,
+        seed=2027,
+    )
+    tables = [
+        t.model_copy(update={"capacity": caps[i]}) for i, t in enumerate(base_inp.tables)
+    ]
+    inp = base_inp.model_copy(update={"tables": tables})
+
+    started = time.perf_counter()
+    out = optimize(inp)
+    elapsed = time.perf_counter() - started
+    _assert_valid(inp, out)
+    assert elapsed < 30.0, f"variable-capacity 400-guest run took {elapsed:.2f}s"
+    assert out.unseated == []
+    assert len(out.assignments) == 400
+    assert interface.LAST_RUN_STATS["hard_violations"] == 0
+
+
+def test_zero_capacity_and_insufficient_capacity():
+    guests = [_guest("g1"), _guest("g2"), _guest("g3")]
+    zero_tables = [_table("t1", capacity=0), _table("t2", capacity=0)]
+    out_zero = optimize(
+        OptimizerInput(event_id="ev1", mode="full", guests=guests, tables=zero_tables, conflicts=[])
+    )
+    _assert_valid(
+        OptimizerInput(event_id="ev1", mode="full", guests=guests, tables=zero_tables, conflicts=[]),
+        out_zero,
+    )
+    assert out_zero.assignments == {}
+    assert out_zero.unseated == ["g1", "g2", "g3"]
+    assert all(v["type"] == "capacity" and v.get("reason") == "no_capacity" for v in out_zero.violations)
+
+    small_tables = [_table("t1", capacity=1)]
+    inp_small = OptimizerInput(
+        event_id="ev1", mode="full", guests=guests, tables=small_tables, conflicts=[]
+    )
+    out_small = optimize(inp_small)
+    _assert_valid(inp_small, out_small)
+    assert len(out_small.assignments) == 1
+    assert len(out_small.unseated) == 2
+    assert all(
+        v["type"] == "capacity" and v.get("reason") == "insufficient_capacity"
+        for v in out_small.violations
+    )
+
+
+def test_conflicting_guest_pairs_never_share_table():
+    # Complete conflict triangle across 3 guests with only 2 tables -> 1 must be unseated.
+    guests = [_guest("a"), _guest("b"), _guest("c")]
+    tables = [_table("t1", capacity=5), _table("t2", capacity=5)]
+    conflicts = [
+        ConflictResponse(event_id="ev1", type="keep_apart", guest_a="a", guest_b="b", created_at=NOW),
+        ConflictResponse(event_id="ev1", type="keep_apart", guest_a="b", guest_b="c", created_at=NOW),
+        ConflictResponse(event_id="ev1", type="keep_apart", guest_a="a", guest_b="c", created_at=NOW),
+    ]
+    inp = OptimizerInput(event_id="ev1", mode="full", guests=guests, tables=tables, conflicts=conflicts)
+    out = optimize(inp)
+    _assert_valid(inp, out)
+    assert len(out.assignments) == 2
+    assert len(out.unseated) == 1
+    unseated_viol = [v for v in out.violations if v["guest_ids"] == out.unseated]
+    assert unseated_viol and unseated_viol[0]["type"] == "keep_apart"
+    assert unseated_viol[0]["table_id"] is None
+
+
+def test_family_and_household_grouping():
+    guests = [
+        _guest("f1_a", household_id="fam1", needs_warm=True),
+        _guest("f1_b", household_id="fam1"),
+        _guest("f1_c", household_id="fam1"),
+        _guest("f2_a", household_id="fam2"),
+        _guest("f2_b", household_id="fam2"),
+        _guest("f2_c", household_id="fam2"),
+    ]
+    tables = [_table("t1", capacity=3, is_warm=True), _table("t2", capacity=3)]
+    inp = OptimizerInput(event_id="ev1", mode="full", guests=guests, tables=tables, conflicts=[])
+    out = optimize(inp)
+    _assert_valid(inp, out)
+    assert len({out.assignments[g] for g in ("f1_a", "f1_b", "f1_c")}) == 1
+    assert len({out.assignments[g] for g in ("f2_a", "f2_b", "f2_c")}) == 1
+    assert out.assignments["f1_a"] == "t1"
+    assert out.score == 1.0
+
+
+def test_five_late_rsvps_spare_capacity_zero_existing_moves():
+    # 20 existing seated guests across 4 tables of capacity 7 (8 spare seats).
+    # Add a late family of 5 in minimal_change mode -> 0 existing guests move!
+    existing = [_guest(f"g{i:02d}", household_id=f"hh{i // 4}") for i in range(20)]
+    tables = [_table(f"t{j}", capacity=7, is_warm=(j == 0)) for j in range(4)]
+    base_inp = OptimizerInput(event_id="ev1", mode="full", guests=existing, tables=tables, conflicts=[])
+    base_out = optimize(base_inp)
+    _assert_valid(base_inp, base_out)
+    assert base_out.unseated == []
+
+    late_family = [
+        _guest(f"late{i}", household_id="late_fam", needs_warm=(i == 0)) for i in range(5)
+    ]
+    inp2 = OptimizerInput(
+        event_id="ev1",
+        mode="minimal_change",
+        guests=existing + late_family,
+        tables=tables,
+        conflicts=[],
+        baseline_arrangement=BaselineArrangement(version=1, assignments=base_out.assignments),
+    )
+    out2 = optimize(inp2)
+    _assert_valid(inp2, out2)
+    assert out2.unseated == []
+    moved = sum(1 for gid, tid in base_out.assignments.items() if out2.assignments.get(gid) != tid)
+    assert moved == 0, f"Expected 0 unnecessary moves, got {moved}"
+
+
+def test_late_rsvp_reassignment_required_uses_repair_moves():
+    # t1 (cap 2, wc_slots 1) is full with two non-wheelchair guests (g1, g2).
+    # t2 (cap 2, wc_slots 0) has one non-wheelchair guest (g3) and 1 spare seat.
+    # A late wheelchair guest (g_wc) arrives: naive greedy leaves g_wc unseated,
+    # repair move relocates 1 guest from t1 -> t2 and seats g_wc -> t1 (all 4 seated, 1 move).
+    guests = [
+        _guest("g1"),
+        _guest("g2"),
+        _guest("g3"),
+        _guest("g_wc", wc=True),
+    ]
+    tables = [
+        _table("t1", capacity=2, wheelchair_slots=1),
+        _table("t2", capacity=2, wheelchair_slots=0),
+    ]
+    baseline = {"g1": "t1", "g2": "t1", "g3": "t2"}
+    inp = OptimizerInput(
+        event_id="ev1",
+        mode="minimal_change",
+        guests=guests,
+        tables=tables,
+        conflicts=[],
+        baseline_arrangement=BaselineArrangement(version=1, assignments=baseline),
+    )
+    out = optimize(inp)
+    _assert_valid(inp, out)
+    assert out.unseated == []
+    assert out.assignments["g_wc"] == "t1"
+    moved = sum(1 for gid, tid in baseline.items() if out.assignments.get(gid) != tid)
+    assert moved == 1
+
+
+def test_incremental_cost_matches_on_checked_moves_and_minimal_change():
+    inp = _build_input(
+        n_guests=60,
+        n_tables=8,
+        capacity=8,
+        warm_tables=2,
+        draught_tables=2,
+        wc_tables=3,
+        wc_slots=2,
+        wc_guests=5,
+        warm_guests=10,
+        apart_pairs=6,
+        together_pairs=8,
+        seed=99,
+    )
+    base_out = optimize(inp)
+    guests2 = inp.guests + [_guest("new_a", wc=True), _guest("new_b")]
+    inp2 = OptimizerInput(
+        event_id="ev1",
+        mode="minimal_change",
+        guests=guests2,
+        tables=inp.tables,
+        conflicts=inp.conflicts,
+        baseline_arrangement=BaselineArrangement(version=1, assignments=base_out.assignments),
+    )
+    p = interface._Problem(inp2)
+    best_assign, best_cost, stats = interface._anneal(p, interface._greedy(p))
+    assert best_cost == interface._full_cost(p, best_assign)
+    assert stats["hard_violations"] == 0
