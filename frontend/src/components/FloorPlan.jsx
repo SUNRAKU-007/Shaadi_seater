@@ -399,3 +399,4 @@ export default function FloorPlan({ tables, guests, arrangement, conflicts }) {
     </div>
   );
 }
+

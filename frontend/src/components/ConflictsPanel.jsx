@@ -131,3 +131,4 @@ export default function ConflictsPanel({ guests, conflicts, api, eventId, onRefr
     </div>
   );
 }
+

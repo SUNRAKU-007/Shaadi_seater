@@ -84,3 +84,4 @@ export function createApiClient(baseUrl, apiKey) {
     getJob: (jobId) => request(`/jobs/${encodeURIComponent(jobId)}`),
   };
 }
+

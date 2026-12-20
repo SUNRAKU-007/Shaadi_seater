@@ -335,3 +335,4 @@ export default function GuestsPanel({ guests, api, eventId, onRefresh, onNotify 
     </div>
   );
 }
+

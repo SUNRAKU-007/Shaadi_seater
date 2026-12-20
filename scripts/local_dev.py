@@ -121,7 +121,17 @@ def main() -> None:
             raise RuntimeError(
                 "frontend/dist not found. Run 'npm --prefix frontend run build' first."
             )
-        app.mount("/", StaticFiles(directory=str(dist_dir), html=True), name="frontend")
+
+        from fastapi.responses import FileResponse
+
+        @app.get("/", include_in_schema=False)
+        def serve_index() -> FileResponse:
+            return FileResponse(
+                dist_dir / "index.html",
+                headers={"Cache-Control": "no-store"},
+            )
+
+        app.mount("/", StaticFiles(directory=str(dist_dir)), name="frontend")
 
         print(f"Frontend:  http://127.0.0.1:8000/")
         print(f"API Docs:  http://127.0.0.1:8000/docs")

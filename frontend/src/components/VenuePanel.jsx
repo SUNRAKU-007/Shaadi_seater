@@ -235,3 +235,4 @@ export default function VenuePanel({ tables, guests, api, eventId, onRefresh, on
     </div>
   );
 }
+
