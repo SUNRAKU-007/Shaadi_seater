@@ -3,30 +3,48 @@ import { getInitials } from '../utils/seatingSolver.js';
 
 const HARD_TYPES = new Set(['keep_apart', 'capacity', 'wheelchair']);
 
+function getTableDims(shape, capacity) {
+  const cap = Math.max(1, Number(capacity) || 8);
+  if (shape === 'rect') {
+    const perSide = Math.ceil(cap / 2);
+    const width = Math.max(128, perSide * 32 + 24);
+    const height = 66;
+    return { width, height, radius: 0 };
+  }
+  const radius = Math.max(36, Math.min(60, 26 + cap * 1.6));
+  return { width: radius * 2, height: radius * 2, radius };
+}
+
 function computeSeatPositions(shape, capacity) {
   const count = Math.max(1, Number(capacity) || 8);
+  const dims = getTableDims(shape, count);
   const pts = [];
   if (shape === 'rect') {
-    const w = 152;
-    const h = 68;
     const top = Math.ceil(count / 2);
     const bottom = count - top;
     for (let i = 0; i < top; i++) {
-      const x = top === 1 ? 0 : -w / 2 + 20 + (i * (w - 40)) / (top - 1);
-      pts.push({ x, y: -h / 2 - 17 });
+      const x = top === 1 ? 0 : -dims.width / 2 + 20 + (i * (dims.width - 40)) / (top - 1);
+      pts.push({ x, y: -dims.height / 2 - 17 });
     }
     for (let i = 0; i < bottom; i++) {
-      const x = bottom === 1 ? 0 : -w / 2 + 20 + (i * (w - 40)) / (bottom - 1);
-      pts.push({ x, y: h / 2 + 17 });
+      const x = bottom === 1 ? 0 : -dims.width / 2 + 20 + (i * (dims.width - 40)) / (bottom - 1);
+      pts.push({ x, y: dims.height / 2 + 17 });
     }
   } else {
-    const r = count > 10 ? 68 : count > 8 ? 60 : 54;
+    const r = dims.radius + 17;
     for (let i = 0; i < count; i++) {
       const a = (2 * Math.PI * i) / count - Math.PI / 2;
       pts.push({ x: Math.cos(a) * r, y: Math.sin(a) * r });
     }
   }
   return pts;
+}
+
+function rotatePoint(dx, dy, deg) {
+  const rad = ((deg || 0) * Math.PI) / 180;
+  const c = Math.cos(rad);
+  const s = Math.sin(rad);
+  return { x: dx * c - dy * s, y: dx * s + dy * c };
 }
 
 export default function SeatingWorkspace({
@@ -44,6 +62,8 @@ export default function SeatingWorkspace({
 }) {
   const svgRef = useRef(null);
   const [search, setSearch] = useState('');
+  const [unseatedSearch, setUnseatedSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState('all'); // 'all' | 'hard' | 'soft'
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 36, y: 24 });
   const [panDrag, setPanDrag] = useState(null);
@@ -53,6 +73,7 @@ export default function SeatingWorkspace({
   const [selectedTableId, setSelectedTableId] = useState(null);
   const [assigningGuestId, setAssigningGuestId] = useState(null);
   const [swappingFromId, setSwappingFromId] = useState(null);
+  const [hoverInfo, setHoverInfo] = useState(null); // { guest, table, x, y, hard, soft }
 
   const activeGuests = useMemo(
     () => guests.filter((g) => g.rsvp_status !== 'declined'),
@@ -92,28 +113,31 @@ export default function SeatingWorkspace({
     [activeGuests, assignments]
   );
 
-  // Compute live hard violations & soft warnings per guest
-  const liveIssuesByGuest = useMemo(() => {
-    const map = new Map();
-    const ensure = (gid) => {
-      if (!map.has(gid)) map.set(gid, { hard: [], soft: [] });
-      return map.get(gid);
+  // Compute live hard violations & soft warnings per guest & per table
+  const { liveIssuesByGuest, tableIssueCounts } = useMemo(() => {
+    const byGuest = new Map();
+    const byTable = new Map();
+    const ensureG = (gid) => {
+      if (!byGuest.has(gid)) byGuest.set(gid, { hard: [], soft: [] });
+      return byGuest.get(gid);
+    };
+    const ensureT = (tid) => {
+      if (!byTable.has(tid)) byTable.set(tid, { hard: 0, soft: 0 });
+      return byTable.get(tid);
     };
 
-    // Backend-reported violations (if present)
     if (Array.isArray(arrangement?.violations)) {
       for (const v of arrangement.violations) {
         const bucket = HARD_TYPES.has(v.type) ? 'hard' : 'soft';
         const gids = Array.isArray(v.guest_ids) ? v.guest_ids : [];
         const msg = v.reason || `${(v.type || 'constraint').replace(/_/g, ' ')}`;
         for (const gid of gids) {
-          const entry = ensure(gid);
+          const entry = ensureG(gid);
           if (!entry[bucket].includes(msg)) entry[bucket].push(msg);
         }
       }
     }
 
-    // Client-side live checks for immediate feedback when dragging/reassigning
     for (const c of conflicts) {
       const ta = assignments[c.guest_a];
       const tb = assignments[c.guest_b];
@@ -121,15 +145,15 @@ export default function SeatingWorkspace({
       const na = guestMap.get(c.guest_a)?.name || c.guest_a;
       const nb = guestMap.get(c.guest_b)?.name || c.guest_b;
       if (c.type === 'keep_apart' && ta === tb) {
-        const ma = `Seated at same table as ${nb} (Keep Apart)`;
-        const mb = `Seated at same table as ${na} (Keep Apart)`;
-        if (!ensure(c.guest_a).hard.includes(ma)) ensure(c.guest_a).hard.push(ma);
-        if (!ensure(c.guest_b).hard.includes(mb)) ensure(c.guest_b).hard.push(mb);
+        const ma = `Seated with ${nb} (Keep Apart)`;
+        const mb = `Seated with ${na} (Keep Apart)`;
+        if (!ensureG(c.guest_a).hard.includes(ma)) ensureG(c.guest_a).hard.push(ma);
+        if (!ensureG(c.guest_b).hard.includes(mb)) ensureG(c.guest_b).hard.push(mb);
       } else if (c.type === 'keep_together' && ta !== tb) {
-        const ma = `Not at same table as ${nb} (Keep Together)`;
-        const mb = `Not at same table as ${na} (Keep Together)`;
-        if (!ensure(c.guest_a).soft.includes(ma)) ensure(c.guest_a).soft.push(ma);
-        if (!ensure(c.guest_b).soft.includes(mb)) ensure(c.guest_b).soft.push(mb);
+        const ma = `Separated from ${nb} (Keep Together)`;
+        const mb = `Separated from ${na} (Keep Together)`;
+        if (!ensureG(c.guest_a).soft.includes(ma)) ensureG(c.guest_a).soft.push(ma);
+        if (!ensureG(c.guest_b).soft.includes(mb)) ensureG(c.guest_b).soft.push(mb);
       }
     }
 
@@ -140,32 +164,86 @@ export default function SeatingWorkspace({
         for (const g of seated) {
           const gid = g.guest_id || g.id;
           const m = `Table ${t.name} is over capacity`;
-          if (!ensure(gid).hard.includes(m)) ensure(gid).hard.push(m);
+          if (!ensureG(gid).hard.includes(m)) ensureG(gid).hard.push(m);
         }
       }
       const wcNeeded = seated.filter((g) => g.needs_wheelchair_space);
       if (wcNeeded.length > Number(t.wheelchair_slots || 0)) {
         for (const g of wcNeeded) {
           const gid = g.guest_id || g.id;
-          const m = `Table ${t.name} lacks wheelchair slots`;
-          if (!ensure(gid).hard.includes(m)) ensure(gid).hard.push(m);
+          const m = `Needs wheelchair slot at ${t.name}`;
+          if (!ensureG(gid).hard.includes(m)) ensureG(gid).hard.push(m);
         }
       }
       for (const g of seated) {
         const gid = g.guest_id || g.id;
         if (g.needs_warm && !(t.is_warm || t.isWarm)) {
           const m = 'Prefers a warm table';
-          if (!ensure(gid).soft.includes(m)) ensure(gid).soft.push(m);
+          if (!ensureG(gid).soft.includes(m)) ensureG(gid).soft.push(m);
         }
         if (g.away_from_draught && t.near_draught) {
           const m = 'Prefers away from AC draught';
-          if (!ensure(gid).soft.includes(m)) ensure(gid).soft.push(m);
+          if (!ensureG(gid).soft.includes(m)) ensureG(gid).soft.push(m);
         }
+      }
+
+      const tc = ensureT(tid);
+      for (const g of seated) {
+        const iss = byGuest.get(g.guest_id || g.id);
+        if (iss?.hard?.length) tc.hard += 1;
+        else if (iss?.soft?.length) tc.soft += 1;
       }
     }
 
-    return map;
+    return { liveIssuesByGuest: byGuest, tableIssueCounts: byTable };
   }, [arrangement, conflicts, assignments, guestMap, tables, guestsByTable]);
+
+  // Precompute table layouts + absolute seat world coordinates (for conflict connector lines)
+  const { tablePosMap, seatWorldPos } = useMemo(() => {
+    const tPos = new Map();
+    const sPos = new Map();
+    tables.forEach((t, idx) => {
+      const tid = t.table_id || t.id;
+      const pos = layout.tables[tid] || {
+        x: 240 + (idx % 4) * 210,
+        y: 320 + Math.floor(idx / 4) * 185,
+        shape: 'round',
+        rotation: 0,
+      };
+      tPos.set(tid, pos);
+      const seated = guestsByTable.get(tid) || [];
+      const slots = Math.max(Number(t.capacity) || 8, seated.length);
+      const localCoords = computeSeatPositions(pos.shape, slots);
+      seated.forEach((g, sIdx) => {
+        const lc = localCoords[sIdx];
+        if (!lc) return;
+        const rot = rotatePoint(lc.x, lc.y, pos.rotation);
+        sPos.set(g.guest_id || g.id, { x: pos.x + rot.x, y: pos.y + rot.y });
+      });
+    });
+    return { tablePosMap: tPos, seatWorldPos: sPos };
+  }, [tables, layout.tables, guestsByTable]);
+
+  // Relationship lines ONLY for the currently selected guest (clean & readable on 400+ guest venues!)
+  const activeLines = useMemo(() => {
+    if (panelMode !== 'guest' || !selectedGuestId) return [];
+    const lines = [];
+    for (const c of conflicts) {
+      if (c.guest_a !== selectedGuestId && c.guest_b !== selectedGuestId) continue;
+      const pa = seatWorldPos.get(c.guest_a);
+      const pb = seatWorldPos.get(c.guest_b);
+      if (!pa || !pb) continue;
+      lines.push({
+        key: `${c.guest_a}-${c.guest_b}`,
+        x1: pa.x,
+        y1: pa.y,
+        x2: pb.x,
+        y2: pb.y,
+        type: c.type,
+      });
+    }
+    return lines;
+  }, [panelMode, selectedGuestId, conflicts, seatWorldPos]);
 
   const matchingGuestIds = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -183,26 +261,87 @@ export default function SeatingWorkspace({
     return set;
   }, [search, activeGuests]);
 
+  const visibleUnseated = useMemo(() => {
+    const q = unseatedSearch.trim().toLowerCase();
+    return unseatedGuests.filter((g) => {
+      if (!q) return true;
+      return (
+        (g.name || '').toLowerCase().includes(q) ||
+        (g.household_id || '').toLowerCase().includes(q)
+      );
+    });
+  }, [unseatedGuests, unseatedSearch]);
+
+  function fitToScreen() {
+    const svg = svgRef.current;
+    if (!svg) return;
+    const rect = svg.getBoundingClientRect();
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+
+    for (const o of layout.objects) {
+      minX = Math.min(minX, o.x - o.width / 2);
+      maxX = Math.max(maxX, o.x + o.width / 2);
+      minY = Math.min(minY, o.y - o.height / 2);
+      maxY = Math.max(maxY, o.y + o.height / 2);
+    }
+    for (const t of tables) {
+      const tid = t.table_id || t.id;
+      const pos = tablePosMap.get(tid);
+      if (!pos) continue;
+      const dims = getTableDims(pos.shape, t.capacity);
+      const pad = 34;
+      minX = Math.min(minX, pos.x - dims.width / 2 - pad);
+      maxX = Math.max(maxX, pos.x + dims.width / 2 + pad);
+      minY = Math.min(minY, pos.y - dims.height / 2 - pad);
+      maxY = Math.max(maxY, pos.y + dims.height / 2 + pad);
+    }
+
+    if (!Number.isFinite(minX)) return;
+    const margin = 48;
+    const nextZoom = Math.max(
+      0.28,
+      Math.min(
+        1.4,
+        Number(
+          Math.min(
+            (rect.width - margin * 2) / Math.max(200, maxX - minX),
+            (rect.height - margin * 2) / Math.max(200, maxY - minY)
+          ).toFixed(2)
+        )
+      )
+    );
+    setZoom(nextZoom);
+    setPan({
+      x: Math.round(rect.width / 2 - ((minX + maxX) / 2) * nextZoom),
+      y: Math.round(rect.height / 2 - ((minY + maxY) / 2) * nextZoom),
+    });
+  }
+
+  function handleWheel(e) {
+    if (!e.ctrlKey && !e.metaKey) return;
+    e.preventDefault();
+    const delta = e.deltaY > 0 ? -0.1 : 0.1;
+    setZoom((z) => Math.max(0.28, Math.min(2.2, Number((z + delta).toFixed(2)))));
+  }
+
   function handleSeatClick(guest, tid) {
-    // Active swap flow
     if (swappingFromId) {
       const gid = guest ? guest.guest_id || guest.id : null;
       if (gid && gid === swappingFromId) {
         setSwappingFromId(null);
         return;
       }
-      if (gid) {
-        onSwapGuests(swappingFromId, gid);
-      } else {
-        onAssignGuest(swappingFromId, tid);
-      }
+      if (gid) onSwapGuests(swappingFromId, gid);
+      else onAssignGuest(swappingFromId, tid);
       setSelectedGuestId(swappingFromId);
       setSwappingFromId(null);
       setPanelMode('guest');
       return;
     }
 
-    // Active assign flow from unseated list
     if (assigningGuestId) {
       if (!guest) {
         onAssignGuest(assigningGuestId, tid);
@@ -231,21 +370,22 @@ export default function SeatingWorkspace({
     ? liveIssuesByGuest.get(selectedGuestId) || { hard: [], soft: [] }
     : { hard: [], soft: [] };
 
-  const visibleUnseated = unseatedGuests.filter((g) => {
-    if (!matchingGuestIds) return true;
-    return matchingGuestIds.has(g.guest_id || g.id);
-  });
+  const showSeatInitials = zoom >= 0.65; // LOD for 400+ guest clarity & performance
+  const hardTableTotal = Array.from(tableIssueCounts.values()).filter((c) => c.hard > 0).length;
+  const softTableTotal = Array.from(tableIssueCounts.values()).filter((c) => c.soft > 0).length;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
+      {/* Calm Single-Row Topbar */}
       <div className="canvas-topbar">
         <div>
           <h1 className="page-title" style={{ fontSize: '28px' }}>
             Seating Workspace
           </h1>
           <p className="helper-text" style={{ margin: '2px 0 0' }}>
-            Click any seat to inspect or reassign &middot;{' '}
-            {activeGuests.length - unseatedGuests.length} seated, {unseatedGuests.length} unseated
+            {activeGuests.length - unseatedGuests.length} seated &middot; {unseatedGuests.length}{' '}
+            unseated &middot; {tables.length} tables
+            {mode === 'api' ? ' · Local preview until Re-optimize' : ''}
           </p>
         </div>
 
@@ -253,12 +393,37 @@ export default function SeatingWorkspace({
           <input
             type="search"
             className="input input-sm"
-            style={{ width: '220px' }}
+            style={{ width: '210px' }}
             placeholder="Find guest on floor…"
             aria-label="Search guest on floor plan"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
+
+          <div className="segmented" role="group" aria-label="Filter tables by issue">
+            <button
+              type="button"
+              className={`seg-btn${statusFilter === 'all' ? ' active' : ''}`}
+              onClick={() => setStatusFilter('all')}
+            >
+              All
+            </button>
+            <button
+              type="button"
+              className={`seg-btn${statusFilter === 'hard' ? ' active' : ''}`}
+              onClick={() => setStatusFilter('hard')}
+            >
+              Conflicts ({hardTableTotal})
+            </button>
+            <button
+              type="button"
+              className={`seg-btn${statusFilter === 'soft' ? ' active' : ''}`}
+              onClick={() => setStatusFilter('soft')}
+            >
+              Warnings ({softTableTotal})
+            </button>
+          </div>
+
           <button
             type="button"
             className={`btn btn-sm${panelMode === 'unseated' ? ' btn-gold' : ''}`}
@@ -282,11 +447,11 @@ export default function SeatingWorkspace({
       </div>
 
       {(assigningGuestId || swappingFromId) && (
-        <div className="banner banner-info" role="status">
+        <div className="banner banner-info" role="status" style={{ marginBottom: '10px', padding: '8px 14px' }}>
           <span>
             {assigningGuestId ? (
               <>
-                Click an <strong>open seat</strong> on any table to seat{' '}
+                Click any <strong>open seat</strong> or <strong>table</strong> to assign{' '}
                 <strong>{guestMap.get(assigningGuestId)?.name}</strong>.
               </>
             ) : (
@@ -309,16 +474,6 @@ export default function SeatingWorkspace({
         </div>
       )}
 
-      {mode === 'api' && (
-        <div
-          className="helper-text"
-          style={{ marginBottom: '8px' }}
-        >
-          Manual seat adjustments in Live API mode are previewed locally until you run Re-optimize
-          (the backend persists optimized arrangements).
-        </div>
-      )}
-
       <div className="canvas-frame">
         <div className="svg-stage-wrap">
           <svg
@@ -336,9 +491,13 @@ export default function SeatingWorkspace({
               });
             }}
             onPointerUp={() => setPanDrag(null)}
-            onPointerLeave={() => setPanDrag(null)}
+            onPointerLeave={() => {
+              setPanDrag(null);
+              setHoverInfo(null);
+            }}
+            onWheel={handleWheel}
             role="application"
-            aria-label="Interactive seating chart"
+            aria-label="Theatre-style interactive wedding seating chart"
           >
             <rect width="100%" height="100%" fill="#faf7f2" />
             <g transform={`translate(${pan.x}, ${pan.y}) scale(${zoom})`}>
@@ -357,7 +516,7 @@ export default function SeatingWorkspace({
                     fill={obj.kind === 'stage' ? '#f7ecef' : '#f2ede4'}
                     stroke={obj.kind === 'stage' ? '#c89aa3' : '#d8cebf'}
                     strokeWidth={1.4}
-                    strokeDasharray={obj.kind === 'entrance' ? '5 4' : undefined}
+                    strokeDasharray={obj.kind === 'entrance' || obj.kind === 'exit' ? '5 4' : undefined}
                   />
                   <text
                     textAnchor="middle"
@@ -372,26 +531,46 @@ export default function SeatingWorkspace({
                 </g>
               ))}
 
-              {/* Tables & Interactive Seats */}
-              {tables.map((t, idx) => {
+              {/* Relationship Connector Lines (Selected Guest Only for clarity) */}
+              {activeLines.map((ln) => (
+                <line
+                  key={ln.key}
+                  x1={ln.x1}
+                  y1={ln.y1}
+                  x2={ln.x2}
+                  y2={ln.y2}
+                  stroke={ln.type === 'keep_apart' ? '#a3262a' : '#1f6b45'}
+                  strokeWidth={2}
+                  strokeDasharray={ln.type === 'keep_apart' ? '6 4' : undefined}
+                  pointerEvents="none"
+                  opacity={0.75}
+                />
+              ))}
+
+              {/* Tables & Individual Seats */}
+              {tables.map((t) => {
                 const tid = t.table_id || t.id;
-                const pos = layout.tables[tid] || {
-                  x: 240 + (idx % 4) * 200,
-                  y: 230 + Math.floor(idx / 4) * 185,
-                  shape: 'round',
-                  rotation: 0,
-                };
+                const pos = tablePosMap.get(tid);
+                if (!pos) return null;
+                const dims = getTableDims(pos.shape, t.capacity);
                 const seated = guestsByTable.get(tid) || [];
                 const cap = Number(t.capacity) || 8;
                 const slots = Math.max(cap, seated.length);
                 const seatCoords = computeSeatPositions(pos.shape, slots);
+                const tc = tableIssueCounts.get(tid) || { hard: 0, soft: 0 };
                 const isTableSel = panelMode === 'table' && selectedTableId === tid;
+                const occPct = Math.min(100, Math.round((seated.length / cap) * 100));
+
+                const filterDim =
+                  (statusFilter === 'hard' && tc.hard === 0) ||
+                  (statusFilter === 'soft' && tc.soft === 0);
                 const tableLabel = (t.name || tid).split('·')[0].trim();
 
                 return (
                   <g
                     key={tid}
                     transform={`translate(${pos.x}, ${pos.y}) rotate(${pos.rotation || 0})`}
+                    style={{ opacity: filterDim ? 0.2 : 1 }}
                   >
                     {/* Table Body */}
                     <g
@@ -411,25 +590,42 @@ export default function SeatingWorkspace({
                     >
                       {pos.shape === 'rect' ? (
                         <rect
-                          x={-76}
-                          y={-34}
-                          width={152}
-                          height={68}
+                          x={-dims.width / 2}
+                          y={-dims.height / 2}
+                          width={dims.width}
+                          height={dims.height}
                           rx={10}
                           fill={t.is_warm || t.isWarm ? '#faf3e4' : '#fffdf9'}
-                          stroke={isTableSel ? '#6e1f2d' : '#cfc5b5'}
-                          strokeWidth={isTableSel ? 2.5 : 1.5}
+                          stroke={
+                            isTableSel
+                              ? '#6e1f2d'
+                              : tc.hard > 0
+                                ? '#a3262a'
+                                : tc.soft > 0
+                                  ? '#c48617'
+                                  : '#cfc5b5'
+                          }
+                          strokeWidth={isTableSel || tc.hard > 0 ? 2.4 : 1.5}
                         />
                       ) : (
                         <circle
-                          r={38}
+                          r={dims.radius}
                           fill={t.is_warm || t.isWarm ? '#faf3e4' : '#fffdf9'}
-                          stroke={isTableSel ? '#6e1f2d' : '#cfc5b5'}
-                          strokeWidth={isTableSel ? 2.5 : 1.5}
+                          stroke={
+                            isTableSel
+                              ? '#6e1f2d'
+                              : tc.hard > 0
+                                ? '#a3262a'
+                                : tc.soft > 0
+                                  ? '#c48617'
+                                  : '#cfc5b5'
+                          }
+                          strokeWidth={isTableSel || tc.hard > 0 ? 2.4 : 1.5}
                         />
                       )}
+
                       <text
-                        y={-4}
+                        y={-6}
                         textAnchor="middle"
                         fontSize="11.5"
                         fontWeight="600"
@@ -438,14 +634,38 @@ export default function SeatingWorkspace({
                         {tableLabel.length > 14 ? `${tableLabel.slice(0, 12)}…` : tableLabel}
                       </text>
                       <text
-                        y={12}
+                        y={9}
                         textAnchor="middle"
-                        fontSize="10.5"
+                        fontSize="10"
                         fill={seated.length > cap ? '#a3262a' : '#766d63'}
                         fontWeight={seated.length > cap ? '600' : '400'}
                       >
                         {seated.length} / {cap}
                       </text>
+
+                      {/* Mini Occupancy Bar */}
+                      <rect
+                        x={-20}
+                        y={16}
+                        width={40}
+                        height={3.5}
+                        rx={2}
+                        fill="#e6dfd4"
+                      />
+                      <rect
+                        x={-20}
+                        y={16}
+                        width={(40 * occPct) / 100}
+                        height={3.5}
+                        rx={2}
+                        fill={
+                          seated.length > cap
+                            ? '#a3262a'
+                            : occPct === 100
+                              ? '#1f6b45'
+                              : '#6e1f2d'
+                        }
+                      />
                     </g>
 
                     {/* Individual Seats */}
@@ -469,7 +689,7 @@ export default function SeatingWorkspace({
                               ? '#fceeee'
                               : hasSoft
                                 ? '#fcf4e3'
-                                : '#f3eee6';
+                                : '#efe7dc';
                       const stroke = isSel
                         ? '#6e1f2d'
                         : isMatch
@@ -489,16 +709,33 @@ export default function SeatingWorkspace({
                           transform={`translate(${pt.x}, ${pt.y})`}
                           style={{
                             cursor: 'pointer',
-                            opacity: isDimmed ? 0.25 : 1,
+                            opacity: isDimmed ? 0.22 : 1,
                           }}
                           onPointerDown={(e) => e.stopPropagation()}
                           onClick={() => handleSeatClick(guest, tid)}
+                          onMouseEnter={(e) => {
+                            const rect = svgRef.current?.getBoundingClientRect();
+                            if (!rect) return;
+                            setHoverInfo({
+                              guest,
+                              table: t,
+                              hard: issues?.hard || [],
+                              soft: issues?.soft || [],
+                              x: e.clientX - rect.left,
+                              y: e.clientY - rect.top,
+                            });
+                          }}
+                          onMouseMove={(e) => {
+                            const rect = svgRef.current?.getBoundingClientRect();
+                            if (!rect) return;
+                            setHoverInfo((prev) =>
+                              prev
+                                ? { ...prev, x: e.clientX - rect.left, y: e.clientY - rect.top }
+                                : null
+                            );
+                          }}
+                          onMouseLeave={() => setHoverInfo(null)}
                         >
-                          <title>
-                            {guest
-                              ? `${guest.name}${hasHard ? ' — Hard conflict' : hasSoft ? ' — Preference warning' : ''}`
-                              : `Open seat at ${t.name}`}
-                          </title>
                           <circle
                             r={13}
                             fill={fill}
@@ -506,7 +743,7 @@ export default function SeatingWorkspace({
                             strokeWidth={isSel || hasHard || isMatch ? 2.2 : 1.3}
                             strokeDasharray={!guest ? '3 2' : undefined}
                           />
-                          {guest && (
+                          {guest && showSeatInitials && (
                             <text
                               textAnchor="middle"
                               dominantBaseline="middle"
@@ -526,6 +763,51 @@ export default function SeatingWorkspace({
             </g>
           </svg>
 
+          {/* Crisp Floating Hover Tooltip */}
+          {hoverInfo && (
+            <div
+              style={{
+                position: 'absolute',
+                left: Math.min(hoverInfo.x + 14, 520),
+                top: Math.max(10, hoverInfo.y - 12),
+                pointerEvents: 'none',
+                background: '#1e1b18',
+                color: '#fffdf9',
+                padding: '7px 11px',
+                borderRadius: '6px',
+                fontSize: '12px',
+                lineHeight: 1.4,
+                boxShadow: '0 6px 18px rgba(30,27,24,0.22)',
+                maxWidth: '240px',
+                zIndex: 10,
+              }}
+            >
+              {hoverInfo.guest ? (
+                <>
+                  <div style={{ fontWeight: 600 }}>{hoverInfo.guest.name}</div>
+                  <div style={{ opacity: 0.75, fontSize: '11px' }}>
+                    {hoverInfo.guest.household_id || 'Individual'} &middot; {hoverInfo.table.name}
+                  </div>
+                  {hoverInfo.hard.length > 0 && (
+                    <div style={{ color: '#ffb4b4', fontSize: '11px', marginTop: '3px' }}>
+                      Hard: {hoverInfo.hard[0]}
+                    </div>
+                  )}
+                  {hoverInfo.hard.length === 0 && hoverInfo.soft.length > 0 && (
+                    <div style={{ color: '#ffd98e', fontSize: '11px', marginTop: '3px' }}>
+                      Soft: {hoverInfo.soft[0]}
+                    </div>
+                  )}
+                </>
+              ) : (
+                <>
+                  <div style={{ fontWeight: 600 }}>Available Seat</div>
+                  <div style={{ opacity: 0.75, fontSize: '11px' }}>{hoverInfo.table.name}</div>
+                </>
+              )}
+            </div>
+          )}
+
           {/* Compact Legend */}
           <div className="canvas-legend" aria-label="Seat legend">
             <span>
@@ -533,20 +815,20 @@ export default function SeatingWorkspace({
               Open
             </span>
             <span>
-              <span className="legend-dot" style={{ background: '#f3eee6', border: '1px solid #8e7d6d' }} />
+              <span className="legend-dot" style={{ background: '#efe7dc', border: '1px solid #8e7d6d' }} />
               Occupied
             </span>
             <span>
+              <span className="legend-dot" style={{ background: '#6e1f2d' }} />
+              Selected
+            </span>
+            <span>
               <span className="legend-dot" style={{ background: '#fceeee', border: '1.5px solid #a3262a' }} />
-              Conflict
+              Hard
             </span>
             <span>
               <span className="legend-dot" style={{ background: '#fcf4e3', border: '1.5px solid #c48617' }} />
-              Warning
-            </span>
-            <span>
-              <span className="legend-dot" style={{ background: '#a8843f' }} />
-              Match
+              Soft
             </span>
           </div>
 
@@ -555,7 +837,7 @@ export default function SeatingWorkspace({
               type="button"
               className="btn btn-sm btn-icon"
               aria-label="Zoom out"
-              onClick={() => setZoom((z) => Math.max(0.45, Number((z - 0.1).toFixed(2))))}
+              onClick={() => setZoom((z) => Math.max(0.28, Number((z - 0.1).toFixed(2))))}
             >
               −
             </button>
@@ -566,24 +848,17 @@ export default function SeatingWorkspace({
               type="button"
               className="btn btn-sm btn-icon"
               aria-label="Zoom in"
-              onClick={() => setZoom((z) => Math.min(2, Number((z + 0.1).toFixed(2))))}
+              onClick={() => setZoom((z) => Math.min(2.2, Number((z + 0.1).toFixed(2))))}
             >
               +
             </button>
-            <button
-              type="button"
-              className="btn btn-sm btn-ghost"
-              onClick={() => {
-                setZoom(1);
-                setPan({ x: 36, y: 24 });
-              }}
-            >
-              Reset
+            <button type="button" className="btn btn-sm btn-ghost" onClick={fitToScreen}>
+              Fit
             </button>
           </div>
         </div>
 
-        {/* Calm Contextual Right Panel */}
+        {/* Contextual Side Panel */}
         <aside className="canvas-side-panel" aria-label="Seating details panel">
           <div className="canvas-side-head">
             <strong className="card-title-sans">
@@ -607,6 +882,15 @@ export default function SeatingWorkspace({
           <div className="canvas-side-body">
             {panelMode === 'unseated' && (
               <>
+                <input
+                  type="search"
+                  className="input input-sm"
+                  placeholder="Search unseated guests…"
+                  aria-label="Search unseated guests"
+                  style={{ marginBottom: '12px' }}
+                  value={unseatedSearch}
+                  onChange={(e) => setUnseatedSearch(e.target.value)}
+                />
                 {visibleUnseated.length === 0 ? (
                   <p className="muted" style={{ fontSize: '13px', margin: 0 }}>
                     {unseatedGuests.length === 0
@@ -616,9 +900,9 @@ export default function SeatingWorkspace({
                 ) : (
                   <>
                     <p className="helper-text" style={{ marginTop: 0 }}>
-                      Select a guest below, then click any open seat or table to assign them.
+                      Select a guest, then click an open seat or table.
                     </p>
-                    {visibleUnseated.map((g) => {
+                    {visibleUnseated.slice(0, 100).map((g) => {
                       const gid = g.guest_id || g.id;
                       const isPicked = assigningGuestId === gid;
                       return (
@@ -632,10 +916,15 @@ export default function SeatingWorkspace({
                             <div style={{ fontWeight: 600, fontSize: '13px' }}>{g.name}</div>
                             <div className="helper-text">{g.household_id || 'Individual'}</div>
                           </div>
-                          <span className="pill">{isPicked ? 'Assigning…' : 'Seat'}</span>
+                          <span className="pill">{isPicked ? 'Pick seat' : 'Assign'}</span>
                         </button>
                       );
                     })}
+                    {visibleUnseated.length > 100 && (
+                      <div className="helper-text" style={{ marginTop: '8px' }}>
+                        Showing 100 of {visibleUnseated.length} — refine your search above.
+                      </div>
+                    )}
                   </>
                 )}
               </>
@@ -686,10 +975,16 @@ export default function SeatingWorkspace({
                         {selectedIssues.soft.map((msg, i) => (
                           <div key={`s-${i}`} className="banner banner-warning" style={{ margin: 0, padding: '8px 10px' }}>
                             <div>
-                              <strong>Preference Warning:</strong> {msg}
+                              <strong>Soft Warning:</strong> {msg}
                             </div>
                           </div>
                         ))}
+                      </div>
+                    )}
+                    {activeLines.length > 0 && (
+                      <div className="helper-text" style={{ marginTop: '8px' }}>
+                        Showing {activeLines.length} relationship line
+                        {activeLines.length === 1 ? '' : 's'} on the canvas.
                       </div>
                     )}
                   </div>
@@ -741,7 +1036,7 @@ export default function SeatingWorkspace({
                             setPanelMode('unseated');
                           }}
                         >
-                          Unseat
+                          Remove
                         </button>
                       )}
                     </div>
@@ -801,9 +1096,9 @@ export default function SeatingWorkspace({
                             <div className="helper-text">{g.household_id || 'Individual'}</div>
                           </div>
                           {iss?.hard?.length > 0 ? (
-                            <span className="pill pill-danger">Conflict</span>
+                            <span className="pill pill-danger">Hard</span>
                           ) : iss?.soft?.length > 0 ? (
-                            <span className="pill pill-warning">Warning</span>
+                            <span className="pill pill-warning">Soft</span>
                           ) : (
                             <span className="pill pill-success">OK</span>
                           )}
