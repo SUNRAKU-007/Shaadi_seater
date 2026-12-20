@@ -1,5 +1,6 @@
 from collections import Counter
 import json
+import math
 from typing import Any
 
 from src.errors import AppError
@@ -65,7 +66,16 @@ def _validate_optimizer_output(
             message=f"Violations are not valid JSON: {exc}",
         ) from exc
 
+    if not math.isfinite(output.score):
+        raise AppError(
+            status_code=500,
+            code="INVALID_OPTIMIZER_OUTPUT",
+            message=f"Score must be a finite number, got {output.score!r}",
+        )
+
+    guests_by_id = {g.guest_id: g for g in inp.guests}
     table_counts: Counter[str] = Counter()
+    wheelchair_counts: Counter[str] = Counter()
     for guest_id, table_id in output.assignments.items():
         if guest_id not in valid_guests:
             raise AppError(
@@ -80,6 +90,8 @@ def _validate_optimizer_output(
                 message=f"Assigned unknown table_id '{table_id}'",
             )
         table_counts[table_id] += 1
+        if guests_by_id[guest_id].needs_wheelchair_space:
+            wheelchair_counts[table_id] += 1
 
     for table_id, count in table_counts.items():
         cap = tables_by_id[table_id].capacity
@@ -88,6 +100,32 @@ def _validate_optimizer_output(
                 status_code=500,
                 code="INVALID_OPTIMIZER_OUTPUT",
                 message=f"Table '{table_id}' exceeds capacity ({count} > {cap})",
+            )
+
+    for table_id, wc_count in wheelchair_counts.items():
+        slots = tables_by_id[table_id].wheelchair_slots
+        if wc_count > slots:
+            raise AppError(
+                status_code=500,
+                code="INVALID_OPTIMIZER_OUTPUT",
+                message=(
+                    f"Table '{table_id}' exceeds wheelchair_slots ({wc_count} > {slots})"
+                ),
+            )
+
+    for conflict in inp.conflicts:
+        if conflict.type != "keep_apart":
+            continue
+        ta = output.assignments.get(conflict.guest_a)
+        tb = output.assignments.get(conflict.guest_b)
+        if ta is not None and tb is not None and ta == tb:
+            raise AppError(
+                status_code=500,
+                code="INVALID_OPTIMIZER_OUTPUT",
+                message=(
+                    f"keep_apart conflict violated: '{conflict.guest_a}' and "
+                    f"'{conflict.guest_b}' are both assigned to table '{ta}'"
+                ),
             )
 
 
