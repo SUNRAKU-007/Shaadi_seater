@@ -116,7 +116,12 @@ def main() -> None:
         arr_routes.get_stepfunctions_client = lambda: _LocalStepFunctions()
 
         app = create_app()
-        app.mount("/", StaticFiles(directory=str(ROOT / "frontend"), html=True), name="frontend")
+        dist_dir = ROOT / "frontend" / "dist"
+        if not dist_dir.exists():
+            raise RuntimeError(
+                "frontend/dist not found. Run 'npm --prefix frontend run build' first."
+            )
+        app.mount("/", StaticFiles(directory=str(dist_dir), html=True), name="frontend")
 
         print(f"Frontend:  http://127.0.0.1:8000/")
         print(f"API Docs:  http://127.0.0.1:8000/docs")
