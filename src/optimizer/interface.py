@@ -51,6 +51,8 @@ SA_END_TEMPERATURE = 0.1
 
 UNSEATED = -1
 
+LAST_RUN_STATS: dict[str, Any] = {}
+
 
 class _Problem:
     """Index-based view of the optimizer input (guests/tables sorted by ID)."""
@@ -219,10 +221,10 @@ def _greedy(p: _Problem) -> list[int]:
     return assign
 
 
-def _anneal(p: _Problem, initial: list[int]) -> tuple[list[int], int]:
+def _anneal(p: _Problem, initial: list[int]) -> tuple[list[int], int, dict[str, Any]]:
     """Simulated annealing with incremental (delta) cost evaluation.
 
-    Returns (best assignment seen, its cost)."""
+    Returns (best assignment seen, its cost, run stats)."""
     n, m = p.n, p.m
     cap, slots, wc = p.cap, p.slots, p.wc
     apart, together, hh = p.apart, p.together, p.hh
@@ -235,10 +237,12 @@ def _anneal(p: _Problem, initial: list[int]) -> tuple[list[int], int]:
     hdistinct = [0] * p.n_households
     unseated: list[int] = []
     upos = [-1] * n
+    seated_total = 0
     for i in range(n):
         j = assign[i]
         if j >= 0:
             seat[j] += 1
+            seated_total += 1
             if wc[i]:
                 wc_count[j] += 1
             h = hh[i]
@@ -249,6 +253,7 @@ def _anneal(p: _Problem, initial: list[int]) -> tuple[list[int], int]:
         else:
             upos[i] = len(unseated)
             unseated.append(i)
+    free_seats = sum(cap) - seated_total
 
     def delta(i: int, a: int, b: int) -> int:
         """Cost change of moving guest i from a to b (UNSEATED allowed)."""
@@ -285,10 +290,12 @@ def _anneal(p: _Problem, initial: list[int]) -> tuple[list[int], int]:
         return d
 
     def apply(i: int, b: int) -> None:
+        nonlocal free_seats
         a = assign[i]
         h = hh[i]
         if a >= 0:
             seat[a] -= 1
+            free_seats += 1
             if wc[i]:
                 wc_count[a] -= 1
             if h >= 0:
@@ -304,6 +311,7 @@ def _anneal(p: _Problem, initial: list[int]) -> tuple[list[int], int]:
             upos[i] = -1
         if b >= 0:
             seat[b] += 1
+            free_seats -= 1
             if wc[i]:
                 wc_count[b] += 1
             if h >= 0:
@@ -315,7 +323,8 @@ def _anneal(p: _Problem, initial: list[int]) -> tuple[list[int], int]:
             unseated.append(i)
         assign[i] = b
 
-    current = _full_cost(p, assign)
+    greedy_cost = _full_cost(p, assign)
+    current = greedy_cost
     best = current
     best_assign = assign[:]
 
@@ -325,24 +334,55 @@ def _anneal(p: _Problem, initial: list[int]) -> tuple[list[int], int]:
     alpha = (SA_END_TEMPERATURE / SA_START_TEMPERATURE) ** (1.0 / SA_MAX_ITERATIONS)
     started = time.monotonic()
 
+    iterations_run = 0
+    moves_evaluated = 0
+    moves_accepted = 0
+    stopped_by = "cap"
+
     for it in range(SA_MAX_ITERATIONS):
         if it and (it & 1023) == 0 and time.monotonic() - started > SA_TIME_LIMIT_SECONDS:
+            stopped_by = "time"
             break
+        iterations_run += 1
         t_now = temp
         temp *= alpha
         r = rng.random()
 
-        if unseated and r < 0.15:
+        if free_seats == 0:
+            if r < 0.03:
+                move = "d"
+            else:
+                move = "b"
+        elif unseated:
+            if r < 0.15:
+                move = "c"
+            elif r < 0.18:
+                move = "d"
+            elif r < 0.55:
+                move = "a"
+            else:
+                move = "b"
+        else:
+            if r < 0.03:
+                move = "d"
+            elif r < 0.47:
+                move = "a"
+            else:
+                move = "b"
+
+        if move == "c":
             # (c) seat an unseated guest at a table with space
             i = unseated[rng.randrange(len(unseated))]
             b = rng.randrange(m)
             if seat[b] >= cap[b]:
                 continue
             d = delta(i, UNSEATED, b)
+            moves_evaluated += 1
             if d <= 0 or rng.random() < exp(-d / t_now):
                 apply(i, b)
                 current += d
-        elif r < 0.18:
+                moves_accepted += 1
+        elif move == "d":
             # (d) unseat a guest only if that removes a hard violation
             i = rng.randrange(n)
             a = assign[i]
@@ -357,10 +397,12 @@ def _anneal(p: _Problem, initial: list[int]) -> tuple[list[int], int]:
             if not hard:
                 continue
             d = delta(i, a, UNSEATED)
+            moves_evaluated += 1
             if d <= 0 or rng.random() < exp(-d / t_now):
                 apply(i, UNSEATED)
                 current += d
-        elif r < 0.55:
+                moves_accepted += 1
+        elif move == "a":
             # (a) move one guest to another table with free capacity
             i = rng.randrange(n)
             a = assign[i]
@@ -370,9 +412,11 @@ def _anneal(p: _Problem, initial: list[int]) -> tuple[list[int], int]:
             if b == a or seat[b] >= cap[b]:
                 continue
             d = delta(i, a, b)
+            moves_evaluated += 1
             if d <= 0 or rng.random() < exp(-d / t_now):
                 apply(i, b)
                 current += d
+                moves_accepted += 1
         else:
             # (b) swap two guests at different tables (capacity unchanged)
             i = rng.randrange(n)
@@ -384,9 +428,11 @@ def _anneal(p: _Problem, initial: list[int]) -> tuple[list[int], int]:
             d1 = delta(i, a, b)
             apply(i, b)
             d = d1 + delta(k, b, a)
+            moves_evaluated += 1
             if d <= 0 or rng.random() < exp(-d / t_now):
                 apply(k, a)
                 current += d
+                moves_accepted += 1
             else:
                 apply(i, a)
 
@@ -394,7 +440,15 @@ def _anneal(p: _Problem, initial: list[int]) -> tuple[list[int], int]:
             best = current
             best_assign = assign[:]
 
-    return best_assign, best
+    stats = {
+        "iterations_run": iterations_run,
+        "moves_evaluated": moves_evaluated,
+        "moves_accepted": moves_accepted,
+        "greedy_cost": greedy_cost,
+        "final_cost": best,
+        "stopped_by": stopped_by,
+    }
+    return best_assign, best, stats
 
 
 def _build_output(p: _Problem, assign: list[int]) -> OptimizerOutput:
@@ -412,10 +466,20 @@ def _build_output(p: _Problem, assign: list[int]) -> OptimizerOutput:
         g, t = guests[i], tables[j]
         if g.needs_warm and not t.is_warm:
             violations.append({"type": "needs_warm", "guest_ids": [g.guest_id], "table_id": t.table_id})
-        if g.away_from_draught and t.near_draught:
-            violations.append(
-                {"type": "away_from_draught", "guest_ids": [g.guest_id], "table_id": t.table_id}
-            )
+        if t.near_draught:
+            if g.away_from_draught:
+                violations.append(
+                    {"type": "away_from_draught", "guest_ids": [g.guest_id], "table_id": t.table_id}
+                )
+            elif g.age_group == "senior":
+                violations.append(
+                    {
+                        "type": "away_from_draught",
+                        "guest_ids": [g.guest_id],
+                        "table_id": t.table_id,
+                        "reason": "senior",
+                    }
+                )
 
     for j in range(p.m):
         wc_here = [i for i in range(p.n) if assign[i] == j and p.wc[i]]
@@ -458,12 +522,16 @@ def _build_output(p: _Problem, assign: list[int]) -> OptimizerOutput:
             }
         )
 
-    score = max(0.0, 1.0 - 0.05 * len(violations) - 0.2 * len(unseated_idx) / p.n)
+    unsatisfied: set[str] = {guests[i].guest_id for i in unseated_idx}
+    for v in violations:
+        for gid in v.get("guest_ids", ()):
+            unsatisfied.add(gid)
+    score = round(1.0 - len(unsatisfied) / p.n, 4)
     return OptimizerOutput(
         assignments=assignments,
         unseated=sorted(guests[i].guest_id for i in unseated_idx),
         violations=violations,
-        score=float(round(score, 4)),
+        score=float(score),
     )
 
 
@@ -493,10 +561,30 @@ def optimize(inp: OptimizerInput) -> OptimizerOutput:
     A teammate may replace ONLY this file and MUST keep this exact signature.
     See the module docstring for the cost weights.
     """
+    global LAST_RUN_STATS
     p = _Problem(inp)
     if p.n == 0:
+        LAST_RUN_STATS = {
+            "iterations_run": 0,
+            "moves_evaluated": 0,
+            "moves_accepted": 0,
+            "greedy_cost": 0,
+            "final_cost": 0,
+            "stopped_by": "cap",
+        }
         return OptimizerOutput(assignments={}, unseated=[], violations=[], score=1.0)
     assign = _greedy(p)
     if p.m > 0:
-        assign, _ = _anneal(p, assign)
+        assign, _, stats = _anneal(p, assign)
+        LAST_RUN_STATS = stats
+    else:
+        cost = _full_cost(p, assign)
+        LAST_RUN_STATS = {
+            "iterations_run": 0,
+            "moves_evaluated": 0,
+            "moves_accepted": 0,
+            "greedy_cost": cost,
+            "final_cost": cost,
+            "stopped_by": "cap",
+        }
     return _build_output(p, assign)

@@ -156,12 +156,18 @@ def large_run():
     started = time.perf_counter()
     out = optimize(inp)
     elapsed = time.perf_counter() - started
-    return inp, out, elapsed
+    stats = dict(interface.LAST_RUN_STATS)
+    return inp, out, elapsed, stats
 
 
 def test_large_instance_seats_everyone_without_hard_violations(large_run):
-    inp, out, elapsed = large_run
+    inp, out, elapsed, stats = large_run
     assert elapsed < 30, f"optimizer took {elapsed:.1f}s"
+    assert stats["iterations_run"] == interface.SA_MAX_ITERATIONS
+    print(
+        f"\n[400-guest] greedy_cost={stats['greedy_cost']} "
+        f"final_cost={stats['final_cost']} elapsed={elapsed:.3f}s"
+    )
     _assert_valid(inp, out)
     assert out.unseated == []
     assert len(out.assignments) == 400
@@ -172,12 +178,12 @@ def test_large_instance_seats_everyone_without_hard_violations(large_run):
 
 
 def test_large_instance_no_worse_than_greedy_start(large_run):
-    inp, out, _ = large_run
+    inp, out, _, _ = large_run
     assert compute_cost(inp, out.assignments) <= compute_cost(inp, greedy_assignments(inp))
 
 
 def test_minimal_change_keeps_previous_seats_stable(large_run):
-    inp, out, _ = large_run
+    inp, out, _, _ = large_run
     declined = {"g010", "g200"}
     new_guests = [_guest("new1"), _guest("new2"), _guest("new3", household_id="hhnew")]
     guests = [g for g in inp.guests if g.guest_id not in declined] + new_guests
@@ -250,7 +256,7 @@ def test_incremental_cost_matches_full_recompute():
         seed=11,
     )
     p = interface._Problem(inp)
-    best_assign, best_cost = interface._anneal(p, interface._greedy(p))
+    best_assign, best_cost, _ = interface._anneal(p, interface._greedy(p))
     assert best_cost == interface._full_cost(p, best_assign)
 
 
@@ -292,3 +298,121 @@ def test_one_table_too_small():
     assert len(out.assignments) == 2
     assert len(out.unseated) == 1
     assert [v["type"] for v in out.violations] == ["capacity"]
+    assert out.score == round(1.0 - 1 / 3, 4)
+
+
+def test_senior_draught_violation_and_fraction_satisfied_score():
+    # Single near_draught table: senior without flag gets reason="senior";
+    # adult with flag gets no reason key; keep_together split counts both guests.
+    guests = [
+        _guest("g1", age="senior", away=False),
+        _guest("g2", age="adult", away=True),
+        _guest("g3", age="adult"),
+        _guest("g4", age="adult"),
+    ]
+    tables = [_table("t1", capacity=4, near_draught=True)]
+    inp = OptimizerInput(
+        event_id="ev1", mode="full", guests=guests, tables=tables, conflicts=[]
+    )
+    out = optimize(inp)
+    draught_viols = {v["guest_ids"][0]: v for v in out.violations if v["type"] == "away_from_draught"}
+    assert set(draught_viols.keys()) == {"g1", "g2"}
+    assert draught_viols["g1"].get("reason") == "senior"
+    assert "reason" not in draught_viols["g2"]
+    # 2 of 4 guests unsatisfied -> score = 0.5
+    assert out.score == 0.5
+
+    # keep_together split counts both guests in score
+    guests2 = [_guest("a"), _guest("b"), _guest("c"), _guest("d")]
+    tables2 = [_table("t1", capacity=1), _table("t2", capacity=3)]
+    conflicts2 = [
+        ConflictResponse(
+            event_id="ev1", type="keep_together", guest_a="a", guest_b="b", created_at=NOW
+        ),
+        ConflictResponse(
+            event_id="ev1", type="keep_apart", guest_a="a", guest_b="c", created_at=NOW
+        ),
+        ConflictResponse(
+            event_id="ev1", type="keep_apart", guest_a="a", guest_b="d", created_at=NOW
+        ),
+    ]
+    # a must sit alone at t1 (away from c and d), so (a, b) is split -> 2 unsatisfied out of 4
+    out2 = optimize(
+        OptimizerInput(
+            event_id="ev1", mode="full", guests=guests2, tables=tables2, conflicts=conflicts2
+        )
+    )
+    assert any(v["type"] == "keep_together" for v in out2.violations)
+    assert out2.score == 0.5
+
+
+def test_greedy_hostile_instance():
+    # 10 tables of capacity 10: 5 warm (50 warm seats), 5 non-warm.
+    # 100 guests total: 12 households of 4 (48 guests, 2 warm + 2 non-warm each)
+    # with keep_together between household members, plus 52 individuals (36 warm, 16 non-warm)
+    # => 60 guests want warm tables. Plus 6 keep_apart pairs across households.
+    tables = [
+        _table(f"tw{i}", capacity=10, is_warm=True) for i in range(5)
+    ] + [
+        _table(f"tc{i}", capacity=10, is_warm=False) for i in range(5)
+    ]
+
+    guests = []
+    conflicts = []
+    hh_members: list[list[str]] = []
+    for h in range(12):
+        members = []
+        for m in range(4):
+            gid = f"h{h:02d}_m{m}"
+            members.append(gid)
+            guests.append(
+                _guest(gid, household_id=f"hh{h:02d}", needs_warm=(m < 2))
+            )
+        hh_members.append(members)
+        for idx_a in range(len(members)):
+            for idx_b in range(idx_a + 1, len(members)):
+                conflicts.append(
+                    ConflictResponse(
+                        event_id="ev1",
+                        type="keep_together",
+                        guest_a=members[idx_a],
+                        guest_b=members[idx_b],
+                        created_at=NOW,
+                    )
+                )
+
+    for i in range(52):
+        guests.append(_guest(f"solo{i:02d}", needs_warm=(i < 36)))
+
+    for p_idx in range(6):
+        conflicts.append(
+            ConflictResponse(
+                event_id="ev1",
+                type="keep_apart",
+                guest_a=hh_members[p_idx * 2][0],
+                guest_b=hh_members[p_idx * 2 + 1][0],
+                created_at=NOW,
+            )
+        )
+
+    assert sum(1 for g in guests if g.needs_warm) == 60
+
+    inp = OptimizerInput(
+        event_id="ev1", mode="full", guests=guests, tables=tables, conflicts=conflicts
+    )
+    greedy_cost = compute_cost(inp, greedy_assignments(inp))
+    out = optimize(inp)
+    stats = dict(interface.LAST_RUN_STATS)
+
+    _assert_valid(inp, out)
+    assert stats["iterations_run"] == interface.SA_MAX_ITERATIONS
+    assert stats["greedy_cost"] == greedy_cost
+    final_cost = compute_cost(inp, out.assignments)
+    assert final_cost == stats["final_cost"]
+    assert final_cost <= greedy_cost
+
+    warm_violations = sum(1 for v in out.violations if v["type"] == "needs_warm")
+    print(
+        f"\n[greedy-hostile] greedy_cost={greedy_cost} "
+        f"final_cost={final_cost} needs_warm_violations={warm_violations}"
+    )
