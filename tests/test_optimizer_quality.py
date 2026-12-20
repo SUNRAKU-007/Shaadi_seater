@@ -347,28 +347,25 @@ def test_senior_draught_violation_and_fraction_satisfied_score():
 
 
 def test_greedy_hostile_instance():
-    # 10 tables of capacity 10: 5 warm (50 warm seats), 5 non-warm.
-    # 100 guests total: 12 households of 4 (48 guests, 2 warm + 2 non-warm each)
-    # with keep_together between household members, plus 52 individuals (36 warm, 16 non-warm)
-    # => 60 guests want warm tables. Plus 6 keep_apart pairs across households.
-    tables = [
-        _table(f"tw{i}", capacity=10, is_warm=True) for i in range(5)
-    ] + [
-        _table(f"tc{i}", capacity=10, is_warm=False) for i in range(5)
-    ]
+    # 10 tables of capacity 10: t0-t4 warm, t5-t9 non-warm.
+    # 12 households of 4 (hh0-hh11) with keep_together between every pair of members.
+    # Warm-seekers: all members of hh0-hh9 (40) + 20 singles (s0-s19) = 60.
+    # Non-warm: hh10, hh11 (8) + 32 fillers (f0-f31).
+    # 6 keep_apart pairs among fillers: (f0, f1), (f2, f3), ..., (f10, f11).
+    tables = [_table(f"t{i}", capacity=10, is_warm=(i < 5)) for i in range(10)]
 
     guests = []
     conflicts = []
-    hh_members: list[list[str]] = []
+    hh_members: dict[int, list[str]] = {}
     for h in range(12):
         members = []
         for m in range(4):
-            gid = f"h{h:02d}_m{m}"
+            gid = f"hh{h}_m{m}"
             members.append(gid)
             guests.append(
-                _guest(gid, household_id=f"hh{h:02d}", needs_warm=(m < 2))
+                _guest(gid, household_id=f"hh{h}", needs_warm=(h < 10))
             )
-        hh_members.append(members)
+        hh_members[h] = members
         for idx_a in range(len(members)):
             for idx_b in range(idx_a + 1, len(members)):
                 conflicts.append(
@@ -381,25 +378,48 @@ def test_greedy_hostile_instance():
                     )
                 )
 
-    for i in range(52):
-        guests.append(_guest(f"solo{i:02d}", needs_warm=(i < 36)))
+    for i in range(20):
+        guests.append(_guest(f"s{i}", needs_warm=True))
+    for i in range(32):
+        guests.append(_guest(f"f{i}", needs_warm=False))
 
     for p_idx in range(6):
         conflicts.append(
             ConflictResponse(
                 event_id="ev1",
                 type="keep_apart",
-                guest_a=hh_members[p_idx * 2][0],
-                guest_b=hh_members[p_idx * 2 + 1][0],
+                guest_a=f"f{p_idx * 2}",
+                guest_b=f"f{p_idx * 2 + 1}",
                 created_at=NOW,
             )
         )
 
-    assert sum(1 for g in guests if g.needs_warm) == 60
-
     inp = OptimizerInput(
         event_id="ev1", mode="full", guests=guests, tables=tables, conflicts=conflicts
     )
+
+    # Known optimal reference solution (cost == 300: 10 needs_warm violations)
+    reference: dict[str, str] = {}
+    for t_idx in range(5):
+        tid = f"t{t_idx}"
+        for gid in hh_members[t_idx * 2] + hh_members[t_idx * 2 + 1]:
+            reference[gid] = tid
+        reference[f"s{t_idx * 2}"] = tid
+        reference[f"s{t_idx * 2 + 1}"] = tid
+    for gid in hh_members[10] + ["s10", "s11", "f0", "f2", "f4", "f6"]:
+        reference[gid] = "t5"
+    for gid in hh_members[11] + ["s12", "s13", "f1", "f3", "f5", "f7"]:
+        reference[gid] = "t6"
+    for gid in ["s14", "s15", "f8", "f10"] + [f"f{i}" for i in range(12, 18)]:
+        reference[gid] = "t7"
+    for gid in ["s16", "s17", "f9", "f11"] + [f"f{i}" for i in range(18, 24)]:
+        reference[gid] = "t8"
+    for gid in ["s18", "s19"] + [f"f{i}" for i in range(24, 32)]:
+        reference[gid] = "t9"
+
+    assert len(reference) == 100
+    assert compute_cost(inp, reference) == 300
+
     greedy_cost = compute_cost(inp, greedy_assignments(inp))
     out = optimize(inp)
     stats = dict(interface.LAST_RUN_STATS)
@@ -409,10 +429,10 @@ def test_greedy_hostile_instance():
     assert stats["greedy_cost"] == greedy_cost
     final_cost = compute_cost(inp, out.assignments)
     assert final_cost == stats["final_cost"]
-    assert final_cost <= greedy_cost
 
     warm_violations = sum(1 for v in out.violations if v["type"] == "needs_warm")
     print(
         f"\n[greedy-hostile] greedy_cost={greedy_cost} "
         f"final_cost={final_cost} needs_warm_violations={warm_violations}"
     )
+    assert final_cost <= 330

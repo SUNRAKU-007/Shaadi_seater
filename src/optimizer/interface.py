@@ -96,6 +96,13 @@ class _Problem:
         hmap = {h: k for k, h in enumerate(hh_ids)}
         self.n_households = len(hh_ids)
         self.hh = [hmap[g.household_id] if g.household_id else -1 for g in self.guests]
+        self.hh_members: list[list[int]] = [[] for _ in range(self.n_households)]
+        for i, h in enumerate(self.hh):
+            if h >= 0:
+                self.hh_members[h].append(i)
+        self.hh_has_together: list[bool] = [
+            any(bool(self.together[i]) for i in members) for members in self.hh_members
+        ]
 
         self.minimal = inp.mode == "minimal_change" and inp.baseline_arrangement is not None
         self.baseline: list[int | None] = [None] * n
@@ -185,24 +192,70 @@ def _greedy(p: _Problem) -> list[int]:
                 place(i, j)
 
     remaining = [i for i in range(p.n) if assign[i] < 0]
-    remaining.sort(
-        key=lambda i: (
-            0 if p.wc[i] else 1,
-            -len(p.apart[i]),
-            0 if p.guests[i].needs_warm else 1,
-            0 if p.guests[i].away_from_draught else 1,
-            p.guests[i].household_id or "",
+    hh_rem_members: dict[int, list[int]] = {}
+    for i in remaining:
+        h = p.hh[i]
+        if h >= 0:
+            hh_rem_members.setdefault(h, []).append(i)
+
+    hh_group_key: dict[int, tuple[int, int, int, int, int, str]] = {}
+    for h, mems in hh_rem_members.items():
+        if p.hh_has_together[h]:
+            hh_group_key[h] = (
+                0 if any(p.wc[m] for m in mems) else 1,
+                -max(len(p.apart[m]) for m in mems),
+                0 if any(p.guests[m].needs_warm for m in mems) else 1,
+                0 if any(p.guests[m].away_from_draught for m in mems) else 1,
+                0,
+                p.guests[mems[0]].household_id or "",
+            )
+
+    def _sort_key(i: int) -> tuple[Any, ...]:
+        h = p.hh[i]
+        if h in hh_group_key:
+            return (
+                hh_group_key[h],
+                0 if p.wc[i] else 1,
+                -len(p.apart[i]),
+                0 if p.guests[i].needs_warm else 1,
+                0 if p.guests[i].away_from_draught else 1,
+                p.guests[i].guest_id,
+            )
+        return (
+            (
+                0 if p.wc[i] else 1,
+                -len(p.apart[i]),
+                0 if p.guests[i].needs_warm else 1,
+                0 if p.guests[i].away_from_draught else 1,
+                1,
+                p.guests[i].household_id or "",
+            ),
+            0,
+            0,
+            0,
+            0,
             p.guests[i].guest_id,
         )
-    )
+
+    remaining.sort(key=_sort_key)
     for i in remaining:
+        h = p.hh[i]
+        valid_tables = [j for j in range(p.m) if can_place(i, j)]
+        if not valid_tables:
+            continue
+        candidate_tables = valid_tables
+        if h >= 0:
+            mems = p.hh_members[h]
+            if len(mems) > 1 and all(assign[m] < 0 for m in mems):
+                needed = len(mems)
+                fitting = [j for j in valid_tables if p.cap[j] - seat[j] >= needed]
+                if fitting:
+                    candidate_tables = fitting
+
         best_j = UNSEATED
         best_key: tuple[int, int, int] | None = None
-        h = p.hh[i]
         partners = set(p.together[i])
-        for j in range(p.m):
-            if not can_place(i, j):
-                continue
+        for j in candidate_tables:
             score = p.static[i][j]
             household_here = False
             for q in members[j]:
@@ -235,6 +288,10 @@ def _anneal(p: _Problem, initial: list[int]) -> tuple[list[int], int, dict[str, 
     wc_count = [0] * m
     hcount = [[0] * m for _ in range(p.n_households)]
     hdistinct = [0] * p.n_households
+    hh_members = p.hh_members
+    n_households = p.n_households
+    members: list[list[int]] = [[] for _ in range(m)]
+    mpos = [-1] * n
     unseated: list[int] = []
     upos = [-1] * n
     seated_total = 0
@@ -243,6 +300,8 @@ def _anneal(p: _Problem, initial: list[int]) -> tuple[list[int], int, dict[str, 
         if j >= 0:
             seat[j] += 1
             seated_total += 1
+            mpos[i] = len(members[j])
+            members[j].append(i)
             if wc[i]:
                 wc_count[j] += 1
             h = hh[i]
@@ -296,6 +355,12 @@ def _anneal(p: _Problem, initial: list[int]) -> tuple[list[int], int, dict[str, 
         if a >= 0:
             seat[a] -= 1
             free_seats += 1
+            pos_m = mpos[i]
+            last_m = members[a].pop()
+            if last_m != i:
+                members[a][pos_m] = last_m
+                mpos[last_m] = pos_m
+            mpos[i] = -1
             if wc[i]:
                 wc_count[a] -= 1
             if h >= 0:
@@ -312,6 +377,8 @@ def _anneal(p: _Problem, initial: list[int]) -> tuple[list[int], int, dict[str, 
         if b >= 0:
             seat[b] += 1
             free_seats -= 1
+            mpos[i] = len(members[b])
+            members[b].append(i)
             if wc[i]:
                 wc_count[b] += 1
             if h >= 0:
@@ -351,6 +418,10 @@ def _anneal(p: _Problem, initial: list[int]) -> tuple[list[int], int, dict[str, 
         if free_seats == 0:
             if r < 0.03:
                 move = "d"
+            elif r < 0.11:
+                move = "e"
+            elif r < 0.19:
+                move = "f"
             else:
                 move = "b"
         elif unseated:
@@ -358,19 +429,121 @@ def _anneal(p: _Problem, initial: list[int]) -> tuple[list[int], int, dict[str, 
                 move = "c"
             elif r < 0.18:
                 move = "d"
-            elif r < 0.55:
+            elif r < 0.26:
+                move = "e"
+            elif r < 0.34:
+                move = "f"
+            elif r < 0.64:
                 move = "a"
             else:
                 move = "b"
         else:
             if r < 0.03:
                 move = "d"
-            elif r < 0.47:
+            elif r < 0.11:
+                move = "e"
+            elif r < 0.19:
+                move = "f"
+            elif r < 0.56:
                 move = "a"
             else:
                 move = "b"
 
-        if move == "c":
+        if move == "e":
+            # (e) household block swap: whole household at A <-> same-size block at B
+            if n_households == 0 or m < 2:
+                continue
+            h1 = rng.randrange(n_households)
+            if hdistinct[h1] != 1:
+                continue
+            mems1 = hh_members[h1]
+            k = len(mems1)
+            a = assign[mems1[0]]
+            if a < 0 or hcount[h1][a] != k:
+                continue
+            b = rng.randrange(m)
+            if b == a or seat[b] < k:
+                continue
+            # Prefer a household wholly at B with size k; otherwise guests at B with no keep_together partners
+            block_b: list[int] | None = None
+            seen_h: set[int] = set()
+            for g_b in members[b]:
+                hb = hh[g_b]
+                if hb >= 0 and hb not in seen_h:
+                    seen_h.add(hb)
+                    if hdistinct[hb] == 1 and len(hh_members[hb]) == k and hcount[hb][b] == k:
+                        block_b = hh_members[hb]
+                        break
+            if block_b is None:
+                cands = [g_b for g_b in members[b] if not together[g_b]]
+                if len(cands) < k:
+                    continue
+                block_b = cands if len(cands) == k else rng.sample(cands, k)
+            d = 0
+            history: list[tuple[int, int]] = []
+            for u, v in zip(mems1, block_b):
+                d += delta(u, a, b)
+                apply(u, b)
+                history.append((u, a))
+                d += delta(v, b, a)
+                apply(v, a)
+                history.append((v, b))
+            moves_evaluated += 1
+            if d <= 0 or rng.random() < exp(-d / t_now):
+                current += d
+                moves_accepted += 1
+            else:
+                for g_idx, old_t in reversed(history):
+                    apply(g_idx, old_t)
+        elif move == "f":
+            # (f) household gather: swap outlying members of a split household into its target table
+            if n_households == 0 or m < 2:
+                continue
+            h1 = rng.randrange(n_households)
+            if hdistinct[h1] < 2:
+                continue
+            mems1 = hh_members[h1]
+            counts_h1 = hcount[h1]
+            target = -1
+            target_cnt = 0
+            for u in mems1:
+                tu = assign[u]
+                if tu >= 0 and counts_h1[tu] > target_cnt:
+                    target = tu
+                    target_cnt = counts_h1[tu]
+            if target < 0:
+                continue
+            outliers = [u for u in mems1 if assign[u] >= 0 and assign[u] != target]
+            if not outliers:
+                continue
+            cands = [
+                v
+                for v in members[target]
+                if hh[v] != h1 and all(assign[q] != target for q in together[v])
+            ]
+            if not cands:
+                continue
+            swap_n = min(len(outliers), len(cands))
+            chosen_outliers = outliers if len(outliers) == swap_n else outliers[:swap_n]
+            chosen_cands = cands if len(cands) == swap_n else rng.sample(cands, swap_n)
+            d = 0
+            history = []
+            for u, v in zip(chosen_outliers, chosen_cands):
+                src = assign[u]
+                d += delta(u, src, target)
+                apply(u, target)
+                history.append((u, src))
+                d += delta(v, target, src)
+                apply(v, src)
+                history.append((v, target))
+            moves_evaluated += 1
+            if d <= 0 or rng.random() < exp(-d / t_now):
+                current += d
+                moves_accepted += 1
+            else:
+                for g_idx, old_t in reversed(history):
+                    apply(g_idx, old_t)
+        elif move == "c":
             # (c) seat an unseated guest at a table with space
             i = unseated[rng.randrange(len(unseated))]
             b = rng.randrange(m)
