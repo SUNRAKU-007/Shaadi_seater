@@ -6,6 +6,8 @@ import {
   listGuests,
   patchGuest,
 } from '../api.js';
+import { RELATION_TAGS, SIDES } from '../data/mockWeddingData.js';
+import { getGuestMetaMap, saveGuestMeta } from '../utils/liveOverlayStore.js';
 import CsvUpload from './CsvUpload.jsx';
 import ErrorBanner from './ErrorBanner.jsx';
 import LoadingSpinner from './LoadingSpinner.jsx';
@@ -19,14 +21,19 @@ const INITIAL_FORM = {
   needs_warm: false,
   needs_wheelchair_space: false,
   away_from_draught: false,
+  side: 'mutual',
+  relation: '',
+  mustSitWarmVip: false,
 };
 
 export default function GuestsTab({ eventId }) {
   const [guests, setGuests] = useState([]);
+  const [metaMap, setMetaMap] = useState(() => getGuestMetaMap(eventId));
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [search, setSearch] = useState('');
   const [rsvpFilter, setRsvpFilter] = useState('all');
+  const [sideFilter, setSideFilter] = useState('all');
 
   const [form, setForm] = useState(INITIAL_FORM);
   const [saving, setSaving] = useState(false);
@@ -39,6 +46,7 @@ export default function GuestsTab({ eventId }) {
     try {
       const data = await listGuests(eventId);
       setGuests(Array.isArray(data?.items) ? data.items : []);
+      setMetaMap(getGuestMetaMap(eventId));
     } catch (err) {
       setError(err.message || 'Failed to load guests.');
     } finally {
@@ -47,23 +55,35 @@ export default function GuestsTab({ eventId }) {
   }
 
   useEffect(() => {
+    setMetaMap(getGuestMetaMap(eventId));
     loadGuests();
   }, [eventId]);
+
+  function handleMetaChange(guestId, patch) {
+    const nextMap = saveGuestMeta(eventId, guestId, patch);
+    setMetaMap({ ...nextMap });
+  }
 
   const filteredGuests = useMemo(() => {
     const q = search.trim().toLowerCase();
     return guests.filter((g) => {
+      const meta = metaMap[g.guest_id] || {};
+      const side = meta.side || 'mutual';
       if (rsvpFilter !== 'all' && g.rsvp_status !== rsvpFilter) {
+        return false;
+      }
+      if (sideFilter !== 'all' && side !== sideFilter) {
         return false;
       }
       if (!q) return true;
       return (
         (g.name || '').toLowerCase().includes(q) ||
         (g.household_id || '').toLowerCase().includes(q) ||
-        (g.guest_id || '').toLowerCase().includes(q)
+        (g.guest_id || '').toLowerCase().includes(q) ||
+        (meta.relation || '').toLowerCase().includes(q)
       );
     });
-  }, [guests, search, rsvpFilter]);
+  }, [guests, metaMap, search, rsvpFilter, sideFilter]);
 
   async function handleAddGuest(e) {
     e.preventDefault();
@@ -81,6 +101,7 @@ export default function GuestsTab({ eventId }) {
       return;
     }
 
+    // Send only fields accepted by the backend REST API
     const payload = {
       name: trimmedName,
       household_id: form.household_id.trim(),
@@ -97,6 +118,18 @@ export default function GuestsTab({ eventId }) {
     setSaving(true);
     try {
       const created = await createGuest(eventId, payload);
+      const createdId = created?.guest_id || trimmedId;
+      if (createdId) {
+        const nextMap = saveGuestMeta(eventId, createdId, {
+          side: form.side,
+          relation: form.relation,
+          isVip: Boolean(form.mustSitWarmVip),
+          mustSitWarmVip: Boolean(form.mustSitWarmVip),
+          warmthPriority: form.mustSitWarmVip ? 5 : 3,
+        });
+        setMetaMap({ ...nextMap });
+      }
+
       if (created && created.guest_id) {
         setGuests((prev) => [...prev, created]);
       } else {
@@ -202,6 +235,39 @@ export default function GuestsTab({ eventId }) {
             </div>
 
             <div className="form-group">
+              <label htmlFor="guest-side">Wedding Side</label>
+              <select
+                id="guest-side"
+                className="select"
+                value={form.side}
+                onChange={(e) => setForm((f) => ({ ...f, side: e.target.value }))}
+              >
+                {Object.entries(SIDES).map(([key, info]) => (
+                  <option key={key} value={key}>
+                    {info.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="form-group">
+              <label htmlFor="guest-relation">Relation</label>
+              <select
+                id="guest-relation"
+                className="select"
+                value={form.relation}
+                onChange={(e) => setForm((f) => ({ ...f, relation: e.target.value }))}
+              >
+                <option value="">Select relation...</option>
+                {RELATION_TAGS.map((tag) => (
+                  <option key={tag} value={tag}>
+                    {tag}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="form-group">
               <label htmlFor="guest-age">Age Group</label>
               <select
                 id="guest-age"
@@ -231,6 +297,14 @@ export default function GuestsTab({ eventId }) {
           </div>
 
           <div className="checkbox-row">
+            <label className="checkbox-label">
+              <input
+                type="checkbox"
+                checked={form.mustSitWarmVip}
+                onChange={(e) => setForm((f) => ({ ...f, mustSitWarmVip: e.target.checked }))}
+              />
+              ★ Warm VIP / Family Table
+            </label>
             <label className="checkbox-label">
               <input
                 type="checkbox"
@@ -285,10 +359,25 @@ export default function GuestsTab({ eventId }) {
             id="guest-search"
             type="search"
             className="input"
-            placeholder="Name, household, or ID..."
+            placeholder="Name, household, relation, or ID..."
             value={search}
             onChange={(e) => setSearch(e.target.value)}
           />
+
+          <label htmlFor="guest-side-filter" className="helper-text">
+            Side
+          </label>
+          <select
+            id="guest-side-filter"
+            className="select"
+            value={sideFilter}
+            onChange={(e) => setSideFilter(e.target.value)}
+          >
+            <option value="all">All sides</option>
+            <option value="bride">Bride&apos;s Side</option>
+            <option value="groom">Groom&apos;s Side</option>
+            <option value="mutual">Mutual</option>
+          </select>
 
           <label htmlFor="guest-rsvp-filter" className="helper-text">
             RSVP
@@ -313,7 +402,7 @@ export default function GuestsTab({ eventId }) {
             <p>
               {guests.length === 0
                 ? 'No guests added yet. Use the form above or upload a CSV.'
-                : 'No guests match your search or RSVP filter.'}
+                : 'No guests match your search or filters.'}
             </p>
           </div>
         ) : (
@@ -323,7 +412,8 @@ export default function GuestsTab({ eventId }) {
                 <tr>
                   <th>Name</th>
                   <th>Household</th>
-                  <th>Preferences &amp; Age (click tags to toggle)</th>
+                  <th>Side &amp; Relation</th>
+                  <th>Preferences, VIP &amp; Age</th>
                   <th>RSVP</th>
                   <th>Actions</th>
                 </tr>
@@ -331,6 +421,11 @@ export default function GuestsTab({ eventId }) {
               <tbody>
                 {filteredGuests.map((guest) => {
                   const busy = Boolean(busyGuestIds[guest.guest_id]);
+                  const meta = metaMap[guest.guest_id] || {};
+                  const side = meta.side || 'mutual';
+                  const relation = meta.relation || '';
+                  const isWarmVip = Boolean(meta.mustSitWarmVip);
+
                   return (
                     <tr key={guest.guest_id}>
                       <td>
@@ -342,6 +437,55 @@ export default function GuestsTab({ eventId }) {
                       <td>{guest.household_id || <span className="muted">—</span>}</td>
                       <td>
                         <div className="chips">
+                          <select
+                            aria-label={`Wedding side for ${guest.name}`}
+                            className="select select-compact"
+                            value={side}
+                            onChange={(e) =>
+                              handleMetaChange(guest.guest_id, { side: e.target.value })
+                            }
+                          >
+                            {Object.entries(SIDES).map(([key, info]) => (
+                              <option key={key} value={key}>
+                                {info.short}
+                              </option>
+                            ))}
+                          </select>
+
+                          <select
+                            aria-label={`Relation for ${guest.name}`}
+                            className="select select-compact"
+                            value={relation}
+                            onChange={(e) =>
+                              handleMetaChange(guest.guest_id, { relation: e.target.value })
+                            }
+                          >
+                            <option value="">Relation...</option>
+                            {RELATION_TAGS.map((tag) => (
+                              <option key={tag} value={tag}>
+                                {tag}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </td>
+                      <td>
+                        <div className="chips">
+                          <button
+                            type="button"
+                            className={`chip chip-toggle vip-pill${isWarmVip ? '' : ' inactive'}`}
+                            aria-pressed={isWarmVip}
+                            title="Toggle Warm VIP / Family Table priority"
+                            onClick={() =>
+                              handleMetaChange(guest.guest_id, {
+                                mustSitWarmVip: !isWarmVip,
+                                isVip: !isWarmVip,
+                                warmthPriority: !isWarmVip ? 5 : 3,
+                              })
+                            }
+                          >
+                            ★ Warm VIP
+                          </button>
                           <button
                             type="button"
                             className={`chip chip-toggle chip-warm${guest.needs_warm ? '' : ' inactive'}`}

@@ -1,8 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  createGuest,
   getArrangement,
   getJob,
   listArrangements,
+  listConflicts,
   listGuests,
   listTables,
   startOptimize,
@@ -12,26 +14,39 @@ import {
   buildSeatingCsv,
   formatNothingToOptimize,
 } from '../seatingUtils.js';
+import {
+  buildSeatIndexMap,
+  getGuestMetaMap,
+  getLiveExtraRules,
+  mapLiveTablesToVisual,
+  mergeConflictsAndRules,
+  mergeLiveGuest,
+  saveGuestMeta,
+} from '../utils/liveOverlayStore.js';
+import { evaluatePlan, moveOrSwapGuest } from '../utils/seatingSolver.js';
 import ArrangementHistory from './ArrangementHistory.jsx';
 import ErrorBanner from './ErrorBanner.jsx';
-import FloorPlan from './FloorPlan.jsx';
 import LoadingSpinner from './LoadingSpinner.jsx';
 import SeatingSummary from './SeatingSummary.jsx';
 import UnseatedList from './UnseatedList.jsx';
+import VenueOverview from './VenueOverview.jsx';
 import ViolationsPanel from './ViolationsPanel.jsx';
 
 const POLL_INTERVAL_MS = 2000;
 const POLL_TIMEOUT_MS = 5 * 60 * 1000;
 
-export default function SeatingTab({ eventId }) {
+export default function SeatingTab({ eventId, onOpenRelationships }) {
   const [arrangement, setArrangement] = useState(null);
   const [history, setHistory] = useState([]);
   const [guests, setGuests] = useState([]);
   const [tables, setTables] = useState([]);
+  const [conflicts, setConflicts] = useState([]);
+  const [metaMap, setMetaMap] = useState(() => getGuestMetaMap(eventId));
+  const [extraRules, setExtraRules] = useState(() => getLiveExtraRules(eventId));
+
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-
-  const [jobState, setJobState] = useState(null); // { jobId, status, mode }
+  const [jobState, setJobState] = useState(null);
   const [jobMessage, setJobMessage] = useState('');
 
   const pollTimerRef = useRef(null);
@@ -56,9 +71,10 @@ export default function SeatingTab({ eventId }) {
     setLoading(true);
     setError('');
     try {
-      const [guestsRes, tablesRes, historyRes, arrRes] = await Promise.all([
+      const [guestsRes, tablesRes, conflictsRes, historyRes, arrRes] = await Promise.all([
         listGuests(eventId),
         listTables(eventId),
+        listConflicts(eventId),
         listArrangements(eventId),
         getArrangement(eventId).catch((err) => {
           if (err.status === 404 && err.code === 'ARRANGEMENT_NOT_FOUND') {
@@ -70,8 +86,11 @@ export default function SeatingTab({ eventId }) {
       if (!mountedRef.current) return;
       setGuests(Array.isArray(guestsRes?.items) ? guestsRes.items : []);
       setTables(Array.isArray(tablesRes?.items) ? tablesRes.items : []);
+      setConflicts(Array.isArray(conflictsRes?.items) ? conflictsRes.items : []);
       setHistory(Array.isArray(historyRes?.items) ? historyRes.items : []);
       setArrangement(arrRes);
+      setMetaMap(getGuestMetaMap(eventId));
+      setExtraRules(getLiveExtraRules(eventId));
     } catch (err) {
       if (!mountedRef.current) return;
       setError(err.message || 'Failed to load seating arrangement.');
@@ -97,7 +116,104 @@ export default function SeatingTab({ eventId }) {
     [arrangement, guestMap]
   );
 
+  const visualTables = useMemo(
+    () => mapLiveTablesToVisual(tables, arrangement?.assignments),
+    [tables, arrangement]
+  );
+
+  const visualGuests = useMemo(() => {
+    const assignments = arrangement?.assignments || {};
+    const seatIndexMap = buildSeatIndexMap(assignments);
+    return guests
+      .filter((g) => g.rsvp_status !== 'declined')
+      .map((g) => mergeLiveGuest(g, metaMap, assignments, seatIndexMap));
+  }, [guests, metaMap, arrangement]);
+
+  const combinedRules = useMemo(
+    () => mergeConflictsAndRules(conflicts, extraRules),
+    [conflicts, extraRules]
+  );
+
+  const liveEvaluation = useMemo(() => {
+    const evalResult = evaluatePlan(visualTables, visualGuests, combinedRules);
+    // Merge backend arrangement violations into guestStatuses so red badges show on seats
+    for (const [gid, reasons] of guestViolationMap.entries()) {
+      const st = evalResult.guestStatuses.get(gid);
+      if (st) {
+        for (const r of reasons) {
+          if (!st.conflicts.includes(r)) st.conflicts.push(r);
+        }
+      }
+    }
+    return evalResult;
+  }, [visualTables, visualGuests, combinedRules, guestViolationMap]);
+
   const isJobActive = jobState?.status === 'QUEUED' || jobState?.status === 'RUNNING';
+
+  function handleUpdateGuestMeta(guestId, patch) {
+    const nextMap = saveGuestMeta(eventId, guestId, patch);
+    setMetaMap({ ...nextMap });
+  }
+
+  async function handleCreateGuestAtSeat(guestData, targetTableId) {
+    const created = await createGuest(eventId, {
+      name: guestData.name,
+      household_id: '',
+      needs_warm: Boolean(guestData.mustSitWarmVip),
+      needs_wheelchair_space: false,
+      away_from_draught: false,
+      age_group: 'adult',
+      rsvp_status: 'confirmed',
+    });
+    const newId = created?.guest_id;
+    if (!newId) return null;
+
+    const nextMap = saveGuestMeta(eventId, newId, {
+      side: guestData.side || 'mutual',
+      relation: guestData.relation || '',
+      isVip: Boolean(guestData.isVip || guestData.mustSitWarmVip),
+      mustSitWarmVip: Boolean(guestData.mustSitWarmVip),
+      warmthPriority: guestData.warmthPriority || 3,
+    });
+    setMetaMap({ ...nextMap });
+    setGuests((prev) => [...prev, created]);
+    setArrangement((prev) =>
+      prev
+        ? {
+            ...prev,
+            assignments: { ...(prev.assignments || {}), [newId]: targetTableId },
+            unseated: (prev.unseated || []).filter((id) => id !== newId),
+          }
+        : prev
+    );
+    return newId;
+  }
+
+  function handleMoveOrSwapPreview(sourceGuestId, targetTableId, targetSeatIndex = null) {
+    if (!arrangement) return;
+    const moved = moveOrSwapGuest(
+      visualGuests,
+      visualTables,
+      sourceGuestId,
+      targetTableId,
+      targetSeatIndex
+    );
+    const nextAssignments = {};
+    const nextUnseated = [];
+    for (const g of moved) {
+      if (g.tableId) nextAssignments[g.id] = g.tableId;
+      else nextUnseated.push(g.id);
+    }
+    setArrangement((prev) =>
+      prev
+        ? {
+            ...prev,
+            assignments: nextAssignments,
+            unseated: nextUnseated,
+          }
+        : prev
+    );
+  }
 
   function schedulePoll(jobId, mode, startedAt) {
     stopPolling();
@@ -194,7 +310,7 @@ export default function SeatingTab({ eventId }) {
   return (
     <div>
       <div className="section-header">
-        <h2 className="section-title">Seating Plan</h2>
+        <h2 className="section-title">Seating Plan &amp; Visual Floor Overview</h2>
 
         <div className="form-actions">
           <button
@@ -275,14 +391,21 @@ export default function SeatingTab({ eventId }) {
         <>
           <SeatingSummary arrangement={arrangement} />
 
-          <FloorPlan
-            tables={tables}
-            assignments={arrangement.assignments}
-            guestMap={guestMap}
-            guestViolationMap={guestViolationMap}
+          <VenueOverview
+            tables={visualTables}
+            guests={visualGuests}
+            evaluation={liveEvaluation}
+            onMoveOrSwap={handleMoveOrSwapPreview}
+            onUpdateGuest={handleUpdateGuestMeta}
+            onCreateGuestAtSeat={handleCreateGuestAtSeat}
+            onAutoArrange={() => handleOptimize('full')}
+            onOpenRelationships={onOpenRelationships}
+            autoArrangeLabel={isJobActive ? 'Optimizing...' : '✦ Re-Run Live Solver'}
+            autoArrangeDisabled={isJobActive}
+            hideKpiStrip
           />
 
-          <div className="two-col">
+          <div className="two-col" style={{ marginTop: '16px' }}>
             <ViolationsPanel
               violations={arrangement.violations}
               guestMap={guestMap}
