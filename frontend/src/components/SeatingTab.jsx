@@ -1,12 +1,299 @@
-import React from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  getArrangement,
+  getJob,
+  listArrangements,
+  listGuests,
+  listTables,
+  startOptimize,
+} from '../api.js';
+import {
+  buildGuestViolationMap,
+  buildSeatingCsv,
+  formatNothingToOptimize,
+} from '../seatingUtils.js';
+import ArrangementHistory from './ArrangementHistory.jsx';
+import ErrorBanner from './ErrorBanner.jsx';
+import FloorPlan from './FloorPlan.jsx';
+import LoadingSpinner from './LoadingSpinner.jsx';
+import SeatingSummary from './SeatingSummary.jsx';
+import UnseatedList from './UnseatedList.jsx';
+import ViolationsPanel from './ViolationsPanel.jsx';
 
-export default function SeatingTab() {
+const POLL_INTERVAL_MS = 2000;
+const POLL_TIMEOUT_MS = 5 * 60 * 1000;
+
+export default function SeatingTab({ eventId }) {
+  const [arrangement, setArrangement] = useState(null);
+  const [history, setHistory] = useState([]);
+  const [guests, setGuests] = useState([]);
+  const [tables, setTables] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+
+  const [jobState, setJobState] = useState(null); // { jobId, status, mode }
+  const [jobMessage, setJobMessage] = useState('');
+
+  const pollTimerRef = useRef(null);
+  const mountedRef = useRef(true);
+
+  function stopPolling() {
+    if (pollTimerRef.current) {
+      clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      stopPolling();
+    };
+  }, []);
+
+  async function loadAll() {
+    setLoading(true);
+    setError('');
+    try {
+      const [guestsRes, tablesRes, historyRes, arrRes] = await Promise.all([
+        listGuests(eventId),
+        listTables(eventId),
+        listArrangements(eventId),
+        getArrangement(eventId).catch((err) => {
+          if (err.status === 404 && err.code === 'ARRANGEMENT_NOT_FOUND') {
+            return null;
+          }
+          throw err;
+        }),
+      ]);
+      if (!mountedRef.current) return;
+      setGuests(Array.isArray(guestsRes?.items) ? guestsRes.items : []);
+      setTables(Array.isArray(tablesRes?.items) ? tablesRes.items : []);
+      setHistory(Array.isArray(historyRes?.items) ? historyRes.items : []);
+      setArrangement(arrRes);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setError(err.message || 'Failed to load seating arrangement.');
+    } finally {
+      if (mountedRef.current) {
+        setLoading(false);
+      }
+    }
+  }
+
+  useEffect(() => {
+    stopPolling();
+    setJobState(null);
+    setJobMessage('');
+    loadAll();
+  }, [eventId]);
+
+  const guestMap = useMemo(() => new Map(guests.map((g) => [g.guest_id, g])), [guests]);
+  const tableMap = useMemo(() => new Map(tables.map((t) => [t.table_id, t])), [tables]);
+
+  const guestViolationMap = useMemo(
+    () => buildGuestViolationMap(arrangement?.violations, guestMap),
+    [arrangement, guestMap]
+  );
+
+  const isJobActive = jobState?.status === 'QUEUED' || jobState?.status === 'RUNNING';
+
+  function schedulePoll(jobId, mode, startedAt) {
+    stopPolling();
+    pollTimerRef.current = setTimeout(async () => {
+      if (!mountedRef.current) return;
+
+      if (Date.now() - startedAt >= POLL_TIMEOUT_MS) {
+        setJobState(null);
+        setJobMessage('');
+        setError(
+          'Optimization timed out after 5 minutes. You can refresh or try running it again.'
+        );
+        return;
+      }
+
+      try {
+        const job = await getJob(jobId);
+        if (!mountedRef.current) return;
+
+        const status = job?.status || 'RUNNING';
+        if (status === 'QUEUED' || status === 'RUNNING') {
+          setJobState({ jobId, status, mode });
+          schedulePoll(jobId, mode, startedAt);
+        } else if (status === 'SUCCEEDED') {
+          setJobState(null);
+          setJobMessage('Optimization finished! Reloading seating plan...');
+          await loadAll();
+          if (mountedRef.current) {
+            setJobMessage('');
+          }
+        } else if (status === 'FAILED') {
+          setJobState(null);
+          setJobMessage('');
+          setError(job?.error || 'Optimization job failed.');
+        } else {
+          setJobState(null);
+          setJobMessage('');
+          setError(`Unexpected optimization status: ${status}`);
+        }
+      } catch (err) {
+        if (!mountedRef.current) return;
+        setJobState(null);
+        setJobMessage('');
+        setError(err.message || 'Failed while checking optimization job status.');
+      }
+    }, POLL_INTERVAL_MS);
+  }
+
+  async function handleOptimize(mode) {
+    setError('');
+    setJobMessage('');
+    try {
+      const res = await startOptimize(eventId, mode);
+      const jobId = res?.job_id;
+      const status = res?.status || 'QUEUED';
+      if (!jobId) {
+        setError('Optimizer did not return a job ID.');
+        return;
+      }
+      setJobState({ jobId, status, mode });
+      schedulePoll(jobId, mode, Date.now());
+    } catch (err) {
+      if (err.status === 422 && err.code === 'NOTHING_TO_OPTIMIZE') {
+        setError(formatNothingToOptimize(err));
+      } else if (err.status === 502 && err.code === 'OPTIMIZER_START_FAILED') {
+        setError(
+          err.message || 'Could not start the optimizer service. Please try again in a moment.'
+        );
+      } else {
+        setError(err.message || 'Failed to start optimization.');
+      }
+    }
+  }
+
+  function handleDownloadCsv() {
+    if (!arrangement) return;
+    const csv = buildSeatingCsv({
+      arrangement,
+      tables,
+      guestMap,
+      guestViolationMap,
+    });
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `seating-plan-${eventId}-v${arrangement.version ?? 'latest'}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  }
+
   return (
-    <section className="card">
-      <div className="empty-state">
-        <h3>Seating View</h3>
-        <p>Seating optimization and floor plan view coming next.</p>
+    <div>
+      <div className="section-header">
+        <h2 className="section-title">Seating Plan</h2>
+
+        <div className="form-actions">
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={isJobActive}
+            onClick={() => handleOptimize('full')}
+          >
+            Optimize (full)
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={isJobActive}
+            title="Keeps current seats, moves guests only when needed"
+            onClick={() => handleOptimize('minimal_change')}
+          >
+            Re-optimize (minimal change)
+          </button>
+          {arrangement && (
+            <button type="button" className="btn" onClick={handleDownloadCsv}>
+              Download seating plan (CSV)
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={loadAll}
+            disabled={loading || isJobActive}
+          >
+            Refresh
+          </button>
+        </div>
       </div>
-    </section>
+
+      <ErrorBanner message={error} onDismiss={() => setError('')} />
+
+      {isJobActive && (
+        <div className="banner banner-info" role="status" aria-live="polite">
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+            <span className="spinner" aria-hidden="true" />
+            <span>
+              Optimization is <strong>{jobState.status}</strong> (
+              {jobState.mode === 'minimal_change' ? 'minimal change' : 'full'}). Checking every 2
+              seconds...
+            </span>
+          </div>
+        </div>
+      )}
+
+      {jobMessage && (
+        <div className="banner banner-success" role="status">
+          <span>{jobMessage}</span>
+        </div>
+      )}
+
+      {loading ? (
+        <LoadingSpinner label="Loading seating plan..." />
+      ) : !arrangement ? (
+        <section className="card">
+          <div className="empty-state">
+            <h3>No seating plan yet</h3>
+            <p>
+              Once you have added guests and tables, click <strong>Optimize (full)</strong> to
+              generate your first seating arrangement.
+            </p>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={isJobActive}
+              onClick={() => handleOptimize('full')}
+            >
+              Optimize (full)
+            </button>
+          </div>
+        </section>
+      ) : (
+        <>
+          <SeatingSummary arrangement={arrangement} />
+
+          <FloorPlan
+            tables={tables}
+            assignments={arrangement.assignments}
+            guestMap={guestMap}
+            guestViolationMap={guestViolationMap}
+          />
+
+          <div className="two-col">
+            <ViolationsPanel
+              violations={arrangement.violations}
+              guestMap={guestMap}
+              tableMap={tableMap}
+            />
+            <UnseatedList unseatedIds={arrangement.unseated} guestMap={guestMap} />
+          </div>
+        </>
+      )}
+
+      {!loading && history.length > 0 && <ArrangementHistory history={history} />}
+    </div>
   );
 }
