@@ -522,8 +522,9 @@ export default function App() {
     pollTimerRef.current = setTimeout(async () => {
       if (!mountedRef.current) return;
       if (Date.now() - startedAt >= POLL_TIMEOUT_MS) {
-        setJobState(null);
-        setApiError('Optimization timed out after 5 minutes.');
+        const msg = 'Optimization timed out after 5 minutes.';
+        setJobState({ jobId, status: 'FAILED', mode: optMode, startedAt, error: msg });
+        setApiError(msg);
         return;
       }
       try {
@@ -531,19 +532,21 @@ export default function App() {
         if (!mountedRef.current) return;
         const status = job?.status || 'RUNNING';
         if (status === 'QUEUED' || status === 'RUNNING') {
-          setJobState({ jobId, status, mode: optMode });
+          setJobState({ jobId, status, mode: optMode, startedAt });
           schedulePoll(jobId, optMode, startedAt);
         } else if (status === 'SUCCEEDED') {
-          setJobState(null);
+          setJobState({ jobId, status: 'SUCCEEDED', mode: optMode, startedAt });
           await loadLiveEvent(session.eventId);
         } else {
-          setJobState(null);
-          setApiError(job?.error || `Optimization ended with status: ${status}`);
+          const msg = job?.error || `Optimization ended with status: ${status}`;
+          setJobState({ jobId, status: 'FAILED', mode: optMode, startedAt, error: msg });
+          setApiError(msg);
         }
       } catch (err) {
         if (!mountedRef.current) return;
-        setJobState(null);
-        setApiError(err.message || 'Failed while polling optimization status.');
+        const msg = err.message || 'Failed while polling optimization status.';
+        setJobState({ jobId, status: 'FAILED', mode: optMode, startedAt, error: msg });
+        setApiError(msg);
       }
     }, POLL_INTERVAL_MS);
   }
@@ -551,20 +554,29 @@ export default function App() {
   async function handleRunOptimize(optMode = 'full') {
     setApiError('');
     if (mode === 'api') {
+      const startedAt = Date.now();
       try {
         const res = await startOptimize(session.eventId, optMode);
         if (!res?.job_id) {
-          setApiError('Optimizer did not return a job ID.');
+          const msg = 'Optimizer did not return a job ID.';
+          setJobState({ status: 'FAILED', mode: optMode, startedAt, error: msg });
+          setApiError(msg);
           return;
         }
-        setJobState({ jobId: res.job_id, status: res.status || 'QUEUED', mode: optMode });
-        schedulePoll(res.job_id, optMode, Date.now());
+        setJobState({
+          jobId: res.job_id,
+          status: res.status || 'QUEUED',
+          mode: optMode,
+          startedAt,
+        });
+        schedulePoll(res.job_id, optMode, startedAt);
       } catch (err) {
-        if (err.status === 422 && err.code === 'NOTHING_TO_OPTIMIZE') {
-          setApiError(formatNothingToOptimize(err));
-        } else {
-          setApiError(err.message || 'Failed to start optimization.');
-        }
+        const msg =
+          err.status === 422 && err.code === 'NOTHING_TO_OPTIMIZE'
+            ? formatNothingToOptimize(err)
+            : err.message || 'Failed to start optimization.';
+        setJobState({ status: 'FAILED', mode: optMode, startedAt, error: msg });
+        setApiError(msg);
       }
       return;
     }
@@ -800,6 +812,7 @@ export default function App() {
                 onClearError={() => setApiError('')}
                 onRunOptimize={handleRunOptimize}
                 onOpenSeating={() => setActiveView('seating')}
+                onOpenFinal={() => setActiveView('arrangement')}
               />
             )}
 
