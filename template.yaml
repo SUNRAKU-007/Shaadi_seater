@@ -249,18 +249,36 @@ Resources:
                 - states:StartExecution
               Resource: !Ref OptimizerStateMachine
       Events:
-        ApiProxy:
+        ApiGet:
           Type: HttpApi
           Properties:
             ApiId: !Ref HttpApi
             Path: /{proxy+}
-            Method: ANY
+            Method: GET
+        ApiPost:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /{proxy+}
+            Method: POST
+        ApiPatch:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /{proxy+}
+            Method: PATCH
+        ApiDelete:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /{proxy+}
+            Method: DELETE
         ApiRoot:
           Type: HttpApi
           Properties:
             ApiId: !Ref HttpApi
             Path: /
-            Method: ANY
+            Method: GET
 
   ApiLogGroup:
     Type: AWS::Logs::LogGroup
