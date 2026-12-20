@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Shaadi Seating Solver</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header>
+    <h1>Shaadi Seating Solver</h1>
+    <div class="config-row">
+      <label>API URL <input id="apiUrl" type="url" placeholder="http://127.0.0.1:8000" /></label>
+      <label>Event ID <input id="eventId" type="text" placeholder="winter-wedding-1" /></label>
+      <label>API Key <input id="apiKey" type="password" placeholder="Entered at runtime only" autocomplete="off" /></label>
+      <button id="loadBtn" type="button">Load Event</button>
+    </div>
+    <p id="statusMsg" class="status" role="status"></p>
+  </header>
+
+  <main>
+    <section class="card">
+      <h2>Guests</h2>
+      <form id="guestForm" class="inline-form">
+        <input id="gName" type="text" placeholder="Name" required />
+        <input id="gHousehold" type="text" placeholder="Household ID" />
+        <select id="gAge">
+          <option value="adult">adult</option>
+          <option value="senior">senior</option>
+          <option value="child">child</option>
+        </select>
+        <select id="gRsvp">
+          <option value="confirmed">confirmed</option>
+          <option value="pending">pending</option>
+          <option value="declined">declined</option>
+        </select>
+        <label><input id="gWarm" type="checkbox" /> Warm</label>
+        <label><input id="gWc" type="checkbox" /> Wheelchair</label>
+        <label><input id="gDraught" type="checkbox" /> Away from draught</label>
+        <button type="submit">Add Guest</button>
+      </form>
+      <table id="guestsTable">
+        <thead>
+          <tr><th>ID</th><th>Name</th><th>Household</th><th>Age</th><th>Flags</th><th>RSVP</th><th>Actions</th></tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>Tables</h2>
+      <form id="tableForm" class="inline-form">
+        <input id="tName" type="text" placeholder="Table name" required />
+        <label>Cap <input id="tCap" type="number" min="1" max="500" value="10" required /></label>
+        <label>WC Slots <input id="tWc" type="number" min="0" max="500" value="0" required /></label>
+        <label><input id="tWarm" type="checkbox" /> Warm</label>
+        <label><input id="tDraught" type="checkbox" /> Near draught</label>
+        <button type="submit">Add Table</button>
+      </form>
+      <table id="tablesTable">
+        <thead>
+          <tr><th>ID</th><th>Name</th><th>Capacity</th><th>WC Slots</th><th>Flags</th><th>Actions</th></tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>Conflicts</h2>
+      <form id="conflictForm" class="inline-form">
+        <select id="cType">
+          <option value="keep_apart">keep_apart</option>
+          <option value="keep_together">keep_together</option>
+        </select>
+        <input id="cGuestA" type="text" placeholder="guest_id A" required />
+        <input id="cGuestB" type="text" placeholder="guest_id B" required />
+        <button type="submit">Add Conflict</button>
+      </form>
+      <table id="conflictsTable">
+        <thead>
+          <tr><th>Type</th><th>Guest A</th><th>Guest B</th><th>Actions</th></tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>Optimize &amp; Arrangement</h2>
+      <div class="config-row">
+        <button id="optFullBtn" type="button">Generate Seating (full)</button>
+        <button id="optMinBtn" type="button">RSVP Re-optimize (minimal_change)</button>
+        <button id="refreshArrBtn" type="button">Refresh Arrangement</button>
+      </div>
+      <p id="jobStatus" class="status"></p>
+      <div id="arrSummary"></div>
+      <div id="warningsBox"></div>
+      <div id="unseatedBox"></div>
+      <div id="seatingGrid" class="seating-grid"></div>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>
+
