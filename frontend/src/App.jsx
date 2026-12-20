@@ -739,7 +739,9 @@ export default function App() {
 
             {activeView === 'venue' && (
               <VenueDesigner
+                mode={mode}
                 tables={tables}
+                arrangement={arrangement}
                 layout={layout}
                 onChangeLayout={handleChangeLayout}
                 onAddTable={handleAddTable}
